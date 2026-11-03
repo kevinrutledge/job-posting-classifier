@@ -1,0 +1,52 @@
+[project]
+name = "job-posting-classifier"
+version = "0.1.0"
+description = "A seniority classifier for job postings, distilled from the Claude Haiku labels job-search-automation stores, measured against hand labels, and served on Kubernetes."
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "mypy",
+    "ruff>=0.16.10",
+]
+# the PyTorch fine-tune, run natively on the Mac, since a container on macOS reaches no Apple GPU
+train = [
+    "numpy>=2.5.4",
+    "scikit-learn>=1.9.1",
+    "torch>=2.15.0",
+    "transformers>=5.22.1",
+]
+# the TensorFlow baseline and the KerasHub parity run, which train on CPU
+tf = [
+    "keras-hub>=0.33.0",
+    "tensorflow>=2.21.0",
+]
+# what the serving image installs, ONNX Runtime and a tokenizer, so the image carries no torch or TensorFlow
+serve = [
+    "fastapi>=0.162.0",
+    "numpy>=2.5.4",
+    "onnxruntime>=1.31.1",
+    "prometheus-client>=0.26.0",
+    "tokenizers>=0.23.3",
+    "uvicorn>=0.54.0",
+]
+
+[tool.uv]
+# an application run from src/, not a package to build or install
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# an explicit set rather than ruff's defaults, which change between releases
+select = ["F", "E", "W", "I", "B", "UP", "C4", "SIM", "RUF", "BLE"]
+ignore = ["E501", "RUF022", "SIM108"]
+
+[tool.mypy]
+mypy_path = "src"
+files = ["src"]

@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Tool caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# The exported dataset, model checkpoints, and exported models, all rebuilt from the pipeline's database
+data/
+models/
+
+# IDE
+.vscode/
+.DS_Store
