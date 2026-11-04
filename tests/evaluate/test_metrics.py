@@ -1,6 +1,7 @@
+import numpy as np
 import pytest
 
-from evaluate.metrics import binary_metrics, ranking_metrics
+from evaluate.metrics import best_threshold, binary_metrics, ranking_metrics
 
 
 def test_the_metrics_follow_the_confusion_matrix():
@@ -37,3 +38,8 @@ def test_the_ranking_metrics_score_a_perfect_ranking_at_one():
 
 def test_one_class_gives_no_ranking_metrics():
     assert ranking_metrics([True, True], [0.4, 0.6]).roc_auc is None
+
+
+def test_the_threshold_maximizes_f1():
+    labels = [False, False, True, True]
+    assert best_threshold(labels, np.array([0.1, 0.4, 0.6, 0.9])) == 0.6

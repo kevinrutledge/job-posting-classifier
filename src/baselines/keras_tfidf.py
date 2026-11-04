@@ -17,9 +17,10 @@ import keras
 import numpy as np
 import tensorflow as tf
 
+from evaluate.metrics import best_threshold
 from evaluate.report import Row, format_table, report, split_rows
 
-__all__ = ["main", "model_text", "build_model", "best_threshold"]
+__all__ = ["main", "model_text", "build_model"]
 
 MAX_DESCRIPTION = 6000
 LANE_TOKENS = {"full_time": "lanefulltime", "internship": "laneinternship"}
@@ -60,22 +61,6 @@ def build_model(train_texts: list[str]) -> keras.Model:
         metrics=[keras.metrics.AUC(curve="PR", name="pr_auc")],
     )
     return model
-
-
-def best_threshold(labels: list[bool], scores: np.ndarray) -> float:
-    """Return the score threshold that maximizes F1 over the given rows."""
-    best, best_f1 = 0.5, -1.0
-    for threshold in np.unique(scores):
-        predicted = scores >= threshold
-        true_positives = int(np.sum(predicted & np.array(labels)))
-        if true_positives == 0:
-            continue
-        precision = true_positives / int(np.sum(predicted))
-        recall = true_positives / sum(labels)
-        f1 = 2 * precision * recall / (precision + recall)
-        if f1 > best_f1:
-            best, best_f1 = float(threshold), f1
-    return best
 
 
 def main(argv: list[str] | None = None) -> int:

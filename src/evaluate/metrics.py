@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import numpy as np
 from sklearn.metrics import average_precision_score, roc_auc_score
 
-__all__ = ["BinaryMetrics", "binary_metrics", "RankingMetrics", "ranking_metrics"]
+__all__ = ["BinaryMetrics", "binary_metrics", "RankingMetrics", "ranking_metrics", "best_threshold"]
 
 
 @dataclass(frozen=True)
@@ -63,3 +64,19 @@ def ranking_metrics(labels: Sequence[bool], scores: Sequence[float]) -> RankingM
     if len(set(labels)) < 2:
         return RankingMetrics(None, None)
     return RankingMetrics(float(roc_auc_score(labels, scores)), float(average_precision_score(labels, scores)))
+
+
+def best_threshold(labels: list[bool], scores: np.ndarray) -> float:
+    """Return the score threshold that maximizes F1 over the given rows."""
+    best, best_f1 = 0.5, -1.0
+    for threshold in np.unique(scores):
+        predicted = scores >= threshold
+        true_positives = int(np.sum(predicted & np.array(labels)))
+        if true_positives == 0:
+            continue
+        precision = true_positives / int(np.sum(predicted))
+        recall = true_positives / sum(labels)
+        f1 = 2 * precision * recall / (precision + recall)
+        if f1 > best_f1:
+            best, best_f1 = float(threshold), f1
+    return best
