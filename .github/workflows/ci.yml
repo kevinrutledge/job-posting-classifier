@@ -1,0 +1,56 @@
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  gate:
+    # a named image rather than ubuntu-latest, which moves to a new release on GitHub's schedule
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          # the uv that wrote uv.lock, so CI resolves the lock the way the Mac does, and the Python comes from
+          # .python-version
+          version: "0.11.21"
+          enable-cache: true
+      - name: Install the locked dependencies
+        # every group, since the suite exports a small model with torch and trains the Keras baseline, and torch
+        # comes from PyTorch's CPU index on Linux
+        run: uv sync --locked --all-groups
+      - name: Lint
+        run: uv run --locked ruff check --output-format=github
+      - name: Types
+        run: uv run --locked mypy
+      - name: Suite
+        run: uv run --locked python -m pytest -q
+
+  manifests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install kubectl, kubeconform, and kube-linter
+        # each pinned by version and checked against its SHA-256, the digests from kubectl's and kubeconform's
+        # release checksum files and from kube-linter's release binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cd "$RUNNER_TEMP/bin"
+          curl -fsSLo kubectl https://dl.k8s.io/release/v1.36.3/bin/linux/amd64/kubectl
+          echo "ebbd080e7c2e275093b55915722043257eb24004363e20acb3c4d71919f88336  kubectl" | sha256sum -c
+          curl -fsSLo kubeconform.tar.gz https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz
+          echo "c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3  kubeconform.tar.gz" | sha256sum -c
+          tar -xzf kubeconform.tar.gz kubeconform
+          curl -fsSLo kube-linter https://github.com/stackrox/kube-linter/releases/download/v0.8.3/kube-linter-linux
+          echo "618d299a3e2839c8ca9d86fce0db617be0fba41f0fecbbbfb7fbf1c04299fae1  kube-linter" | sha256sum -c
+          chmod +x kubectl kube-linter
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Validate
+        # the load test's kustomization reads a postings file kept out of git, so its Job is checked from its file
+        run: |
+          kubectl kustomize k8s | kubeconform -strict -summary -kubernetes-version 1.36.0 -
+          kubectl kustomize k8s/backlog | kubeconform -strict -summary -kubernetes-version 1.36.0 -
+          kubeconform -strict -summary -kubernetes-version 1.36.0 loadtest/job.yaml
+      - name: Lint
+        run: |
+          kube-linter lint k8s
+          kube-linter lint loadtest/job.yaml
