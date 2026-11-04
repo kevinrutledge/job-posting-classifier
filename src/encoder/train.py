@@ -1,10 +1,13 @@
 """Fine-tune an Ettin encoder on the Haiku labels in PyTorch, on the Mac's GPU through MPS, and score it.
 
 The model reads what Haiku read, the title and the first 6,000 characters of the description, behind a lane prefix,
-so one model answers both the full-time and the internship question. Batch 2 in fp32 is the largest step that fits
-the 68M model at 1,536 tokens without gradient checkpointing, and 8 accumulated steps make an effective batch of 16.
-bf16 autocast ran slower on MPS than fp32. The loss is class-weighted, the checkpoint kept is the epoch with the best
-dev PR-AUC, and the decision threshold is the one that maximizes F1 on dev, so no test row sets anything.
+so one model answers both the full-time and the internship question. The 68M model at 1,536 tokens ran out of MPS
+memory at batch 8, and batch 4 with gradient checkpointing ran slower than batch 2 without it, so it trains at batch 2
+in fp32 with 8 accumulated steps, an effective batch of 16. bf16 autocast ran slower on MPS than fp32. The MPS cache is
+emptied after each update and each scored batch, since without it the driver's memory grew past 12 GB in 120 steps
+while the live tensors stayed near 1 GB, and the Mac swapped. The loss is class-weighted, the checkpoint kept is the
+epoch with the best dev PR-AUC, and the decision threshold is the one that maximizes F1 on dev, so no test row sets
+anything.
 """
 
 from __future__ import annotations
@@ -73,6 +76,7 @@ def score(model, tokenizer, rows: list[Row], device: torch.device) -> list[float
     for chunk in batches(rows, EVAL_BATCH, shuffle=False, rng=random.Random(SEED)):
         logits = model(**encode(tokenizer, chunk, device)).logits
         scores.extend(torch.softmax(logits, dim=-1)[:, 1].tolist())
+        torch.mps.empty_cache()
     model.train()
     return scores
 
@@ -124,12 +128,14 @@ def main(argv: list[str] | None = None) -> int:
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
+                torch.mps.empty_cache()
             if step % LOG_EVERY == 0:
                 torch.mps.synchronize()
                 now = time.perf_counter()
                 entry = {"epoch": epoch, "step": step, "loss": loss.item() * ACCUMULATE,
                          "rows_per_second": window_rows / (now - window_start),
-                         "peak_gb": torch.mps.driver_allocated_memory() / 2**30}
+                         "allocated_gb": torch.mps.current_allocated_memory() / 2**30,
+                         "driver_gb": torch.mps.driver_allocated_memory() / 2**30}
                 log.write(json.dumps(entry) + "\n")
                 log.flush()
                 print(json.dumps(entry), flush=True)
