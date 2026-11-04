@@ -1,0 +1,49 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: backlog-sample
+spec:
+  completionMode: Indexed
+  # one completion per shard, matching the shard count `dataset.backlog shard` wrote
+  completions: 12
+  parallelism: 3
+  backoffLimitPerIndex: 1
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: score
+          image: job-posting-classifier
+          imagePullPolicy: Never
+          command: ["python", "-m", "serve.batch"]
+          env:
+            - name: DATA
+              value: /data
+          resources:
+            requests:
+              cpu: "2"
+              memory: 1Gi
+            limits:
+              memory: 1536Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: backlog
+              mountPath: /data
+      volumes:
+        - name: backlog
+          # OrbStack shares the Mac's /Users into the cluster at the same path
+          hostPath:
+            path: /path/to/job-posting-classifier/data/backlog
+            type: Directory
