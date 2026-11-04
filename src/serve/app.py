@@ -4,11 +4,17 @@ POST /classify takes a batch of postings and returns each one's decision, in_rea
 calibrated probability where the model ran. /healthz answers while the process is up, /readyz once the model has
 loaded, and /metrics exposes request latency, postings by lane and decision, and the batch size for Prometheus.
 build() reads the bundle from BUNDLE and the ONNX Runtime thread count from THREADS, for uvicorn's --factory.
+
+A lock runs one classify call at a time per process. FastAPI runs the sync handler in a threadpool, and concurrent
+ONNX Runtime runs each held their own attention buffers, which took a pod past its 1.5 GiB limit under 6 concurrent
+requests, while one run on two threads already uses the CPU the pod requests. Requests queue instead, and the HPA
+adds pods for the queue.
 """
 
 from __future__ import annotations
 
 import os
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import asdict
@@ -48,12 +54,14 @@ def create_app(classifier: Answers) -> FastAPI:
                            buckets=(1, 2, 4, 8, 16, 32, 64, 128))
     decisions = Counter("classify_decisions", "Postings answered, by lane and decision", ["lane", "decision"],
                         registry=registry)
+    model_lock = threading.Lock()
 
     @app.post("/classify")
     def classify(request: ClassifyRequest) -> dict:
         started = time.perf_counter()
         postings = [posting.model_dump() for posting in request.postings]
-        results = classifier.classify(postings)
+        with model_lock:
+            results = classifier.classify(postings)
         for posting, result in zip(postings, results, strict=True):
             decisions.labels(posting["lane"], result.decision).inc()
         batch_size.observe(len(postings))

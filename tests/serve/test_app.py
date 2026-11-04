@@ -1,3 +1,7 @@
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 from fastapi.testclient import TestClient
 
 from serve.app import create_app
@@ -48,3 +52,28 @@ def test_the_metrics_count_postings_by_lane_and_decision():
     assert 'classify_decisions_total{decision="in_reach",lane="full_time"} 2.0' in text
     assert 'classify_decisions_total{decision="defer",lane="internship"} 1.0' in text
     assert "classify_request_seconds_count 1.0" in text
+
+
+class SlowClassifier(FakeClassifier):
+    def __init__(self):
+        self.running = 0
+        self.most_running = 0
+        self.guard = threading.Lock()
+
+    def classify(self, postings):
+        with self.guard:
+            self.running += 1
+            self.most_running = max(self.most_running, self.running)
+        time.sleep(0.05)
+        with self.guard:
+            self.running -= 1
+        return super().classify(postings)
+
+
+def test_concurrent_requests_run_the_model_one_at_a_time():
+    classifier = SlowClassifier()
+    client = TestClient(create_app(classifier))
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        statuses = list(pool.map(lambda _: client.post("/classify", json=request("full_time")).status_code, range(12)))
+    assert statuses == [200] * 12
+    assert classifier.most_running == 1
