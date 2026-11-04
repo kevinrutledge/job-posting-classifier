@@ -53,3 +53,8 @@ pythonpath = ["src"]
 [tool.mypy]
 mypy_path = "src"
 files = ["src"]
+
+[[tool.mypy.overrides]]
+# libraries that ship no type information
+module = ["sklearn.*", "keras.*", "tensorflow.*"]
+ignore_missing_imports = true

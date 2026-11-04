@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-__all__ = ["BinaryMetrics", "binary_metrics"]
+from sklearn.metrics import average_precision_score, roc_auc_score
+
+__all__ = ["BinaryMetrics", "binary_metrics", "RankingMetrics", "ranking_metrics"]
 
 
 @dataclass(frozen=True)
@@ -48,3 +50,16 @@ def binary_metrics(labels: Sequence[bool], predictions: Sequence[bool]) -> Binar
     if precision and recall:
         f1 = 2 * precision * recall / (precision + recall)
     return BinaryMetrics(rows, positives, predicted, true_positives, accuracy, precision, recall, f1)
+
+
+@dataclass(frozen=True)
+class RankingMetrics:
+    roc_auc: float | None
+    pr_auc: float | None
+
+
+def ranking_metrics(labels: Sequence[bool], scores: Sequence[float]) -> RankingMetrics:
+    """Return ROC-AUC and average precision, None when the rows hold one class."""
+    if len(set(labels)) < 2:
+        return RankingMetrics(None, None)
+    return RankingMetrics(float(roc_auc_score(labels, scores)), float(average_precision_score(labels, scores)))
