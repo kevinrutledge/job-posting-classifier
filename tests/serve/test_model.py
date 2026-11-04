@@ -1,5 +1,6 @@
 import pytest
 
+import serve.model
 from serve.model import Classifier, decide
 
 
@@ -19,7 +20,8 @@ def test_a_full_time_posting_is_decided_from_its_probability(bundle):
     assert decision.decision == decide(decision.probability, 0.2, 0.8)
 
 
-def test_padding_inside_a_batch_does_not_change_a_score(bundle):
+def test_padding_inside_a_batch_does_not_change_a_score(bundle, monkeypatch):
+    monkeypatch.setattr(serve.model, "BATCH", 2)
     classifier = Classifier(bundle, threads=1)
     short = "python"
     long = "senior data engineer 5+ years python and sql and python and sql and python and sql"

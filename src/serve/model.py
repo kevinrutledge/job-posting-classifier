@@ -2,7 +2,9 @@
 
 A bundle directory holds model.onnx, tokenizer.json, and serving.json, which carries the temperature and, for each lane
 the cascade answers, the low and high thresholds. A posting in a lane serving.json names no thresholds for is deferred
-without running the model, as an internship is, since the internship lane stays on Haiku.
+without running the model, as an internship is, since the internship lane stays on Haiku. The model runs one posting
+at a time: on two CPU threads, batch 1 ran at 0.71 seconds a posting with a 0.89 GiB peak, and batch 8 at 1.19
+seconds with a 3.36 GiB peak, since padding a batch to its longest row adds attention work.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from encoder.text import MAX_LENGTH, model_text
 
 __all__ = ["Classifier", "Decision", "serving_tokenizer", "decide", "BATCH"]
 
-BATCH = 8
+BATCH = 1
 
 
 @dataclass(frozen=True)
