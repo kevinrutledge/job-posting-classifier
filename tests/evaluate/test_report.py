@@ -14,17 +14,17 @@ def make_sets(tmp_path: Path) -> tuple[Path, Path]:
     dataset.mkdir()
     for split in ("train", "dev", "test", "temporal_test"):
         write_jsonl(dataset / f"{split}.jsonl", [
-            {"title": "Senior Data Engineer", "description": "d", "lane": "full_time", "is_entry_level": False},
-            {"title": "Data Engineer", "description": "d", "lane": "full_time", "is_entry_level": False},
-            {"title": "Data Analyst", "description": "d", "lane": "full_time", "is_entry_level": True},
-            {"title": "Software Engineer Intern", "description": "d", "lane": "internship", "is_entry_level": True},
+            {"title": "Senior Data Engineer", "job_url": "u", "description": "d", "lane": "full_time", "is_entry_level": False},
+            {"title": "Data Engineer", "job_url": "u", "description": "d", "lane": "full_time", "is_entry_level": False},
+            {"title": "Data Analyst", "job_url": "u", "description": "d", "lane": "full_time", "is_entry_level": True},
+            {"title": "Software Engineer Intern", "job_url": "u", "description": "d", "lane": "internship", "is_entry_level": True},
         ])
     evals = tmp_path / "evals"
     evals.mkdir()
-    write_jsonl(evals / "full_time.jsonl", [{"title": "Data Engineer", "description": "d", "in_reach": True}])
+    write_jsonl(evals / "full_time.jsonl", [{"title": "Data Engineer", "job_url": "u", "description": "d", "in_reach": True}])
     write_jsonl(evals / "internship.jsonl",
-                [{"title": "Research Scientist Intern", "description": "d", "in_reach": False}])
-    write_jsonl(evals / "internship_gate.jsonl", [{"title": "Data Intern", "description": "d", "in_reach": True}])
+                [{"title": "Research Scientist Intern", "job_url": "u", "description": "d", "in_reach": False}])
+    write_jsonl(evals / "internship_gate.jsonl", [{"title": "Data Intern", "job_url": "u", "description": "d", "in_reach": True}])
     return dataset, evals
 
 

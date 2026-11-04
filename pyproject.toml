@@ -56,5 +56,5 @@ files = ["src"]
 
 [[tool.mypy.overrides]]
 # libraries that ship no type information
-module = ["sklearn.*", "keras.*", "tensorflow.*"]
+module = ["sklearn.*", "scipy.*", "keras.*", "tensorflow.*"]
 ignore_missing_imports = true

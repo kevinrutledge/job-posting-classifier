@@ -28,16 +28,16 @@ def read_jsonl(path: Path) -> list[dict]:
 def split_rows(dataset: Path, split: str) -> list[Row]:
     rows = []
     for record in read_jsonl(dataset / f"{split}.jsonl"):
-        rows.append({"title": record["title"], "description": record["description"], "lane": record["lane"],
-                     "label": record["is_entry_level"]})
+        rows.append({"job_url": record["job_url"], "title": record["title"], "description": record["description"],
+                     "lane": record["lane"], "label": record["is_entry_level"]})
     return rows
 
 
 def hand_rows(evals: Path, name: str, lane: str) -> list[Row]:
     rows = []
     for record in read_jsonl(evals / name):
-        rows.append({"title": record["title"], "description": record["description"], "lane": lane,
-                     "label": record["in_reach"]})
+        rows.append({"job_url": record["job_url"], "title": record["title"], "description": record["description"],
+                     "lane": lane, "label": record["in_reach"]})
     return rows
 
 
