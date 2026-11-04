@@ -47,6 +47,9 @@ src = ["src", "tests"]
 select = ["F", "E", "W", "I", "B", "UP", "C4", "SIM", "RUF", "BLE"]
 ignore = ["E501", "RUF022", "SIM108"]
 
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+
 [tool.mypy]
 mypy_path = "src"
 files = ["src"]
