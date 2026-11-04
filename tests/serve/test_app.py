@@ -7,8 +7,14 @@ from fastapi.testclient import TestClient
 from serve.app import create_app
 from serve.model import Decision
 
+VERSION = {"model": "m1", "fingerprints": {"full_time": "f"}, "cutoff": "2026-11-03", "target_error": 0.01}
+
 
 class FakeClassifier:
+    @property
+    def version(self):
+        return VERSION
+
     def classify(self, postings):
         decisions = []
         for posting in postings:
@@ -28,10 +34,16 @@ def test_classify_returns_a_decision_per_posting():
     client = TestClient(create_app(FakeClassifier()))
     response = client.post("/classify", json=request("full_time", "internship"))
     assert response.status_code == 200
+    assert response.json()["model"] == "m1"
     assert response.json()["results"] == [
         {"job_url": "u0", "decision": "in_reach", "probability": 0.97},
         {"job_url": "u1", "decision": "defer", "probability": None},
     ]
+
+
+def test_version_names_the_model_and_its_labels():
+    response = TestClient(create_app(FakeClassifier())).get("/version")
+    assert response.json() == VERSION
 
 
 def test_an_unknown_lane_is_refused():

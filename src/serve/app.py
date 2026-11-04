@@ -1,8 +1,10 @@
 """The classify service, a FastAPI app over the ONNX classifier.
 
 POST /classify takes a batch of postings and returns each one's decision, in_reach, out_of_reach, or defer, with the
-calibrated probability where the model ran. /healthz answers while the process is up, /readyz once the model has
-loaded, and /metrics exposes request latency, postings by lane and decision, and the batch size for Prometheus.
+calibrated probability where the model ran, under the id of the model that answered. /version returns that id with
+the label fingerprints and the split cutoff the model was trained on. /healthz answers while the process is up,
+/readyz once the model has loaded, and /metrics exposes request latency, postings by lane and decision, and the batch
+size for Prometheus.
 build() reads the bundle from BUNDLE and the ONNX Runtime thread count from THREADS, for uvicorn's --factory.
 
 A lock runs one classify call at a time per process. FastAPI runs the sync handler in a threadpool, and concurrent
@@ -31,6 +33,9 @@ __all__ = ["create_app", "build", "Posting", "ClassifyRequest"]
 
 
 class Answers(Protocol):
+    @property
+    def version(self) -> dict: ...
+
     def classify(self, postings: Sequence[dict]) -> list[Decision]: ...
 
 
@@ -66,7 +71,11 @@ def create_app(classifier: Answers) -> FastAPI:
             decisions.labels(posting["lane"], result.decision).inc()
         batch_size.observe(len(postings))
         latency.observe(time.perf_counter() - started)
-        return {"results": [asdict(result) for result in results]}
+        return {"model": classifier.version["model"], "results": [asdict(result) for result in results]}
+
+    @app.get("/version")
+    def version() -> dict:
+        return classifier.version
 
     @app.get("/healthz")
     def healthz() -> dict:

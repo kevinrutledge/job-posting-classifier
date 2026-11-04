@@ -25,6 +25,7 @@ def bundle(tmp_path_factory):
     tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     tokenizer.save(str(path / "tokenizer.json"))
     (path / "serving.json").write_text(json.dumps({
-        "temperature": 1.0, "lanes": {"full_time": {"low": 0.2, "high": 0.8}},
+        "model": "m1", "fingerprints": {"full_time": "f", "internship": "i"}, "cutoff": "2026-11-03",
+        "target_error": 0.01, "temperature": 1.0, "lanes": {"full_time": {"low": 0.2, "high": 0.8}},
     }))
     return path

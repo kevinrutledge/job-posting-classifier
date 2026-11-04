@@ -40,3 +40,10 @@ def test_the_cascade_decides_from_the_two_thresholds():
     assert decide(0.96, 0.03, 0.95) == "in_reach"
     assert decide(0.02, 0.03, 0.95) == "out_of_reach"
     assert decide(0.5, 0.03, 0.95) == "defer"
+
+
+def test_the_version_names_the_model_and_its_labels(bundle):
+    assert Classifier(bundle, threads=1).version == {
+        "model": "m1", "fingerprints": {"full_time": "f", "internship": "i"}, "cutoff": "2026-11-03",
+        "target_error": 0.01,
+    }

@@ -56,6 +56,11 @@ class Classifier:
         options.intra_op_num_threads = threads
         self.session = ort.InferenceSession(str(bundle / "model.onnx"), options, providers=["CPUExecutionProvider"])
 
+    @property
+    def version(self) -> dict:
+        """Return the model id and the labels it learned from, the fingerprints and the split cutoff."""
+        return {key: self.config[key] for key in ("model", "fingerprints", "cutoff", "target_error")}
+
     def margins(self, texts: Sequence[str]) -> list[float]:
         """Return the logit margin, in reach minus out of reach, of each text."""
         margins: list[float] = []
