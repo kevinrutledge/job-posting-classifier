@@ -32,3 +32,9 @@ def test_the_decisions_keep_the_request_order(bundle):
     postings = [posting("a", "full_time", "python"), posting("b", "internship", "sql"),
                 posting("c", "full_time", "senior")]
     assert [d.job_url for d in Classifier(bundle, threads=1).classify(postings)] == ["a", "b", "c"]
+
+
+def test_the_cascade_decides_from_the_two_thresholds():
+    assert decide(0.96, 0.03, 0.95) == "in_reach"
+    assert decide(0.02, 0.03, 0.95) == "out_of_reach"
+    assert decide(0.5, 0.03, 0.95) == "defer"
