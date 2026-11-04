@@ -1,0 +1,9 @@
+*
+!pyproject.toml
+!uv.lock
+!.python-version
+!src/encoder/__init__.py
+!src/encoder/text.py
+!src/serve/
+!models/serving/
+**/__pycache__

@@ -24,15 +24,13 @@ import numpy as np
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer, get_linear_schedule_with_warmup
 
+from encoder.text import MAX_LENGTH, model_text
 from evaluate.metrics import best_threshold, ranking_metrics
 from evaluate.report import Row, format_table, report, split_rows
 
-__all__ = ["main", "model_text", "class_weights", "batches"]
+__all__ = ["main", "class_weights", "batches"]
 
 MODEL = "jhu-clsp/ettin-encoder-68m"
-MAX_DESCRIPTION = 6000
-MAX_LENGTH = 1536
-LANE_PREFIX = {"full_time": "Full-time posting.", "internship": "Internship posting."}
 BATCH = 2
 ACCUMULATE = 8
 EPOCHS = 3
@@ -42,10 +40,6 @@ WARMUP = 0.06
 EVAL_BATCH = 8
 LOG_EVERY = 20
 SEED = 0
-
-
-def model_text(row: Row) -> str:
-    return f"{LANE_PREFIX[row['lane']]} {row['title']}\n{row['description'][:MAX_DESCRIPTION]}"
 
 
 def class_weights(rows: list[Row]) -> torch.Tensor:

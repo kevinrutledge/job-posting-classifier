@@ -2,7 +2,8 @@ import random
 
 import torch
 
-from encoder.train import MAX_DESCRIPTION, batches, class_weights, model_text
+from encoder.text import MAX_DESCRIPTION, model_text
+from encoder.train import batches, class_weights
 
 
 def test_the_model_reads_the_lane_the_title_and_the_description_haiku_read():

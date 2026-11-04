@@ -18,13 +18,13 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 import torch
-from tokenizers import Tokenizer
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-from encoder.train import MAX_LENGTH, model_text
+from encoder.text import MAX_LENGTH, model_text
 from evaluate.report import split_rows
+from serve.model import decide, serving_tokenizer
 
-__all__ = ["main", "export", "serving_tokenizer", "decide"]
+__all__ = ["main", "export"]
 
 CHECK_ROWS = 200
 CHECK_BATCH = 8
@@ -59,23 +59,6 @@ def export(model_dir: Path, out: Path) -> None:
     )
 
 
-def serving_tokenizer(model_dir: Path) -> Tokenizer:
-    """Load tokenizer.json the way the serving image does, truncating at the training length and padding a batch."""
-    tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
-    tokenizer.enable_truncation(max_length=MAX_LENGTH)
-    pad_id = tokenizer.token_to_id("[PAD]")
-    tokenizer.enable_padding(pad_id=pad_id, pad_token="[PAD]")
-    return tokenizer
-
-
-def decide(probability: float, low: float, high: float) -> str:
-    if probability >= high:
-        return "in_reach"
-    if probability <= low:
-        return "out_of_reach"
-    return "defer"
-
-
 def check(model_dir: Path, onnx_path: Path, dataset: Path, cascade: Path) -> dict:
     rows = split_rows(dataset, "temporal_test")
     rows = [row for row in rows if row["lane"] == "full_time"][:CHECK_ROWS]
@@ -86,7 +69,7 @@ def check(model_dir: Path, onnx_path: Path, dataset: Path, cascade: Path) -> dic
 
     reference_tokenizer = AutoTokenizer.from_pretrained(model_dir)
     model = AutoModelForSequenceClassification.from_pretrained(model_dir).eval()
-    tokenizer = serving_tokenizer(model_dir)
+    tokenizer = serving_tokenizer(model_dir / "tokenizer.json")
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
 
     id_mismatches = 0

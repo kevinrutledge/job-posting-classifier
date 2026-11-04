@@ -10,6 +10,7 @@ dev = [
     "pytest>=8",
     "mypy",
     "ruff>=0.16.10",
+    "httpx>=0.28.1",
 ]
 # the PyTorch fine-tune, run natively on the Mac, since a container on macOS reaches no Apple GPU
 train = [

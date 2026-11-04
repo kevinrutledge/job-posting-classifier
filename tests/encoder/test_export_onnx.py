@@ -3,13 +3,7 @@ import onnxruntime as ort
 import torch
 from transformers import ModernBertConfig, ModernBertForSequenceClassification
 
-from encoder.export_onnx import decide, export
-
-
-def test_the_cascade_decides_from_the_two_thresholds():
-    assert decide(0.96, 0.03, 0.95) == "in_reach"
-    assert decide(0.02, 0.03, 0.95) == "out_of_reach"
-    assert decide(0.5, 0.03, 0.95) == "defer"
+from encoder.export_onnx import export
 
 
 def test_the_exported_graph_matches_pytorch_at_another_batch_and_length(tmp_path):
