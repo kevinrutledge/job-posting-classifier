@@ -1,7 +1,8 @@
 """Write the serving bundle the image copies in, the ONNX model, the tokenizer, and serving.json.
 
-serving.json names the model by the first 16 hex characters of model.onnx's SHA-256, and takes the temperature and the full-time thresholds from the cascade report at the 1% target, and the
-label fingerprints and the split cutoff from the dataset manifest, so a served model names the labels it learned from.
+serving.json names the model by the first 16 hex characters of model.onnx's SHA-256, and takes the temperature and the
+full-time thresholds from the cascade report at the 1% target, and the label fingerprints and the split cutoff from the
+dataset manifest, so a served model names the labels it learned from.
 Only the full-time lane is cascaded, since at every target the internship low band dropped in-reach postings and its
 high band alone answered under a tenth of the rows.
 """
