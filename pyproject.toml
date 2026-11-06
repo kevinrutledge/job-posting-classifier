@@ -12,11 +12,13 @@ dev = [
     "ruff>=0.16.10",
     "httpx>=0.28.1",
 ]
-# the PyTorch fine-tune, run natively on the Mac, since a container on macOS reaches no Apple GPU
+# the PyTorch fine-tune and the retrieval export and scores, run natively on the Mac, since a container on macOS
+# reaches no Apple GPU
 train = [
     "numpy>=2.5.4",
     "onnx>=1.23.2",
     "onnxscript>=0.7.2",
+    "ranx>=0.3.21",
     "scikit-learn>=1.9.1",
     "torch>=2.15.0",
     "transformers>=5.22.1",
@@ -59,7 +61,7 @@ files = ["src"]
 
 [[tool.mypy.overrides]]
 # libraries that ship no type information
-module = ["sklearn.*", "scipy.*", "keras.*", "tensorflow.*", "onnxruntime.*"]
+module = ["sklearn.*", "scipy.*", "keras.*", "tensorflow.*", "onnxruntime.*", "ranx.*"]
 ignore_missing_imports = true
 
 # torch on Linux from PyTorch's CPU index, since the PyPI wheel pulls the CUDA libraries a CPU runner cannot use
