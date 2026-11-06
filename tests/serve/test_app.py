@@ -25,13 +25,31 @@ class FakeClassifier:
         return decisions
 
 
+class FakeEmbedder:
+    model = "e1"
+
+    def embed(self, postings):
+        return [[float(len(posting["title"])), 0.0] for posting in postings]
+
+
+class FakeReranker:
+    model = "r1"
+
+    def score(self, query, postings):
+        return [float(posting["title"] == query["title"]) for posting in postings]
+
+
+def app(classifier=None, embedder=None, reranker=None):
+    return create_app(classifier or FakeClassifier(), embedder or FakeEmbedder(), reranker or FakeReranker())
+
+
 def request(*lanes):
     return {"postings": [{"job_url": f"u{i}", "title": "Data Engineer", "description": "Python", "lane": lane}
                          for i, lane in enumerate(lanes)]}
 
 
 def test_classify_returns_a_decision_per_posting():
-    client = TestClient(create_app(FakeClassifier()))
+    client = TestClient(app())
     response = client.post("/classify", json=request("full_time", "internship"))
     assert response.status_code == 200
     assert response.json()["model"] == "m1"
@@ -42,23 +60,23 @@ def test_classify_returns_a_decision_per_posting():
 
 
 def test_version_names_the_model_and_its_labels():
-    response = TestClient(create_app(FakeClassifier())).get("/version")
+    response = TestClient(app()).get("/version")
     assert response.json() == VERSION
 
 
 def test_an_unknown_lane_is_refused():
-    client = TestClient(create_app(FakeClassifier()))
+    client = TestClient(app())
     assert client.post("/classify", json=request("contract")).status_code == 422
 
 
 def test_the_probes_answer():
-    client = TestClient(create_app(FakeClassifier()))
+    client = TestClient(app())
     assert client.get("/healthz").status_code == 200
     assert client.get("/readyz").status_code == 200
 
 
 def test_the_metrics_count_postings_by_lane_and_decision():
-    client = TestClient(create_app(FakeClassifier()))
+    client = TestClient(app())
     client.post("/classify", json=request("full_time", "full_time", "internship"))
     text = client.get("/metrics").text
     assert 'classify_decisions_total{decision="in_reach",lane="full_time"} 2.0' in text
@@ -66,26 +84,78 @@ def test_the_metrics_count_postings_by_lane_and_decision():
     assert "classify_request_seconds_count 1.0" in text
 
 
-class SlowClassifier(FakeClassifier):
+def test_embed_returns_a_vector_per_posting_under_the_bundle_id():
+    response = TestClient(app()).post("/embed", json={"postings": [{"title": "SRE", "description": "Go"},
+                                                                   {"title": "Data Engineer", "description": "SQL"}]})
+    assert response.status_code == 200
+    assert response.json() == {"model": "e1", "embeddings": [[3.0, 0.0], [13.0, 0.0]]}
+
+
+def test_rerank_returns_a_score_per_posting_under_the_bundle_id():
+    query = {"title": "SRE", "description": "Go"}
+    postings = [{"title": "Data Engineer", "description": "SQL"}, {"title": "SRE", "description": "Rust"}]
+    response = TestClient(app()).post("/rerank", json={"query": query, "postings": postings})
+    assert response.status_code == 200
+    assert response.json() == {"model": "r1", "scores": [0.0, 1.0]}
+
+
+def test_a_posting_without_a_description_is_refused():
+    client = TestClient(app())
+    posting = {"title": "SRE"}
+    assert client.post("/embed", json={"postings": [posting]}).status_code == 422
+    assert client.post("/rerank", json={"query": posting, "postings": []}).status_code == 422
+
+
+def test_the_metrics_time_each_route():
+    client = TestClient(app())
+    client.post("/embed", json={"postings": [{"title": "SRE", "description": "Go"}]})
+    client.post("/rerank", json={"query": {"title": "SRE", "description": "Go"}, "postings": []})
+    text = client.get("/metrics").text
+    assert "embed_request_seconds_count 1.0" in text
+    assert "rerank_request_seconds_count 1.0" in text
+
+
+class Running:
     def __init__(self):
         self.running = 0
         self.most_running = 0
         self.guard = threading.Lock()
 
-    def classify(self, postings):
+    def run(self):
         with self.guard:
             self.running += 1
             self.most_running = max(self.most_running, self.running)
         time.sleep(0.05)
         with self.guard:
             self.running -= 1
-        return super().classify(postings)
 
 
-def test_concurrent_requests_run_the_model_one_at_a_time():
-    classifier = SlowClassifier()
-    client = TestClient(create_app(classifier))
+def test_classify_embed_and_rerank_share_one_model_lock():
+    running = Running()
+
+    class Classifier(FakeClassifier):
+        def classify(self, postings):
+            running.run()
+            return super().classify(postings)
+
+    class Embedder(FakeEmbedder):
+        def embed(self, postings):
+            running.run()
+            return super().embed(postings)
+
+    class Reranker(FakeReranker):
+        def score(self, query, postings):
+            running.run()
+            return super().score(query, postings)
+
+    client = TestClient(app(Classifier(), Embedder(), Reranker()))
+    posting = {"title": "SRE", "description": "Go"}
+    calls = [
+        lambda: client.post("/classify", json=request("full_time")),
+        lambda: client.post("/embed", json={"postings": [posting]}),
+        lambda: client.post("/rerank", json={"query": posting, "postings": [posting]}),
+    ] * 4
     with ThreadPoolExecutor(max_workers=6) as pool:
-        statuses = list(pool.map(lambda _: client.post("/classify", json=request("full_time")).status_code, range(12)))
+        statuses = list(pool.map(lambda call: call().status_code, calls))
     assert statuses == [200] * 12
-    assert classifier.most_running == 1
+    assert running.most_running == 1

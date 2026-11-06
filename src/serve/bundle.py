@@ -50,7 +50,8 @@ def write_bundle(onnx: Path, model_dir: Path, cascade: Path, manifest: Path, out
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(onnx, out / "model.onnx")
     shutil.copyfile(model_dir / "tokenizer.json", out / "tokenizer.json")
-    config = serving_config(model_id(out / "model.onnx"), json.loads(cascade.read_text()), json.loads(manifest.read_text()))
+    config = serving_config(model_id(out / "model.onnx"), json.loads(cascade.read_text()),
+                            json.loads(manifest.read_text()))
     (out / "serving.json").write_text(json.dumps(config, indent=2) + "\n")
     return config
 
