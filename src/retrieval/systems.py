@@ -1,9 +1,9 @@
 """The rankers the retrieval evals compare, each returning a run, a query's candidates mapped to scores.
 
-BM25 is SQLite FTS5's over the title and the description, the index the pipeline stores, queried with the OR of the
-query's distinct words. Dense ranks by cosine. RRF fuses rankings by reciprocal rank at k = 60, and convex fusion
-mixes min-max normalized scores with one weight (Bruch, Gai, and Ingber), a candidate missing from one run taking 0
-there. A rerank rescores a run's head and keeps the rest below it in order. Each run keeps its top POOL.
+BM25 is SQLite FTS5's over the title and the description, queried with the OR of the query's distinct words. Dense
+ranks by cosine. RRF fuses rankings by reciprocal rank at k = 60, and convex fusion mixes min-max normalized scores
+with one weight (Bruch, Gai, and Ingber), a candidate missing from one run taking 0 there. A rerank rescores a run's
+head and keeps the rest below it in order. Each run keeps its top POOL.
 """
 
 from __future__ import annotations
