@@ -1,7 +1,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: classify-load
+  name: service-load
 spec:
   backoffLimit: 0
   ttlSecondsAfterFinished: 3600
@@ -17,7 +17,7 @@ spec:
       containers:
         - name: k6
           image: grafana/k6:2.3.0@sha256:2dd4756ec6e14e62778916e1eb850108e4b499304c02df56760fa0bdb0fba0b8
-          args: ["run", "/scripts/classify.js"]
+          args: ["run", "/scripts/service.js"]
           env:
             - name: TARGET
               value: http://classifier
@@ -38,4 +38,4 @@ spec:
       volumes:
         - name: scripts
           configMap:
-            name: classify-load
+            name: service-load

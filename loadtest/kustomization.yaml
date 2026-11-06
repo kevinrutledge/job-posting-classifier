@@ -4,7 +4,7 @@ namespace: job-posting-classifier
 resources:
   - job.yaml
 configMapGenerator:
-  - name: classify-load
+  - name: service-load
     files:
-      - classify.js
+      - service.js
       - postings.json

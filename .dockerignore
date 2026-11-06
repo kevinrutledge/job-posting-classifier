@@ -4,6 +4,10 @@
 !.python-version
 !src/encoder/__init__.py
 !src/encoder/text.py
+!src/retrieval/__init__.py
+!src/retrieval/text.py
 !src/serve/
 !models/serving/
+!models/retrieval/bge-small-en-v1.5/
+!models/retrieval/ms-marco-minilm-l6-v2/
 **/__pycache__

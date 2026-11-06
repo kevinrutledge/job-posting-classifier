@@ -30,12 +30,13 @@ spec:
             - configMapRef:
                 name: classifier-config
           resources:
-            # the container peaked at 918 MiB answering 32 postings one at a time
+            # with the classifier, embedder, and reranker loaded, a pod settled at about 1.2 GiB after the load test
+            # and peaked at 1,476 MiB of cgroup memory, page cache included, under six concurrent users
             requests:
               cpu: "2"
-              memory: 1Gi
+              memory: 1280Mi
             limits:
-              memory: 1536Mi
+              memory: 2Gi
           startupProbe:
             httpGet:
               path: /readyz
