@@ -1,6 +1,6 @@
 import pytest
 
-from retrieval.search_eval import copy_clusters, judged_share, nl_set, pool_rows, tune_weight
+from retrieval.search_eval import copy_clusters, judged_share, nl_set, overlap, overlap_slices, pool_rows, tune_weight
 
 
 def test_a_copy_group_is_named_by_its_first_url():
@@ -36,3 +36,15 @@ def test_a_pool_is_the_source_and_every_run_top_rows_once():
     runs = {"one": {"n1": {"a": 2.0, "b": 1.0, "c": 0.5}}, "two": {"n1": {"b": 2.0, "d": 1.0}}}
     rows = pool_rows([{"id": "n1", "query": "q", "source": "s"}], runs, depth=2)
     assert rows == [{"id": "n1", "query": "q", "source": "s", "candidates": ["a", "b", "d", "s"]}]
+
+
+def test_the_overlap_is_the_share_of_query_words_the_source_has():
+    assert overlap("Python data roles", "We hire data engineers who write Python") == pytest.approx(2 / 3)
+
+
+def test_the_slices_split_the_queries_at_the_median_overlap():
+    values = {"bm25": {"a": 1.0, "b": 0.0, "c": 0.5}}
+    slices = overlap_slices(values, {"a": 0.9, "b": 0.1, "c": 0.5})
+    assert slices["median"] == 0.5
+    assert (slices["low_queries"], slices["high_queries"]) == (2, 1)
+    assert slices["systems"]["bm25"] == {"low": 0.25, "high": 1.0}

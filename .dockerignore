@@ -9,5 +9,4 @@
 !src/serve/
 !models/serving/
 !models/retrieval/bge-small-en-v1.5/
-!models/retrieval/ms-marco-minilm-l6-v2/
 **/__pycache__

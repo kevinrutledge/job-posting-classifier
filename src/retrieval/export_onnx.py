@@ -8,12 +8,15 @@ since transformers loads a checkpoint in its stored dtype and gte-modernbert-bas
 a float16 graph and ran the PyTorch reference at float16 on CPU.
 
 A bundle under models/retrieval/<name> has model.onnx, tokenizer.json, and model.json, which names the model by the
-first 16 hex characters of model.onnx's SHA-256. The check scores temporal test postings two ways, through
-transformers' tokenizer and PyTorch on CPU, and through the tokenizers library and ONNX Runtime on CPU, the serving
-path. It compares the token ids, the outputs, and the rankings they produce, each posting's nearest neighbor for an
-embedder and each query's top posting for the reranker, counting a tie in the reference apart, since the check rows
-include exact duplicates and output noise breaks a tie either way. It times ONNX Runtime at batch 1 on two threads, the
-way the service runs.
+first 16 hex characters of model.onnx's SHA-256 and carries an embedder's query prefix, the one its model card names
+for a search query, so the bundle owns the query format. A re-export writes different bytes and so a new id, and
+--config-only rewrites model.json alone beside an existing model.onnx.
+
+The check scores temporal test postings two ways, through transformers' tokenizer and PyTorch on CPU, and through the
+tokenizers library and ONNX Runtime on CPU, the serving path. It compares the token ids, the outputs, and the rankings
+they produce, each posting's nearest neighbor for an embedder and each query's top posting for the reranker, counting a
+tie in the reference apart, since the check rows include exact duplicates and output noise breaks a tie either way. It
+times ONNX Runtime at batch 1 on two threads, the way the service runs.
 """
 
 from __future__ import annotations
@@ -36,7 +39,8 @@ from evaluate.report import split_rows
 from retrieval.text import posting_text, serving_tokenizer
 from serve.bundle import model_id
 
-__all__ = ["main", "export", "check", "write_bundle", "ranking_changes", "Spec", "MODELS", "EMBEDDER", "RERANKER"]
+__all__ = ["main", "export", "check", "write_bundle", "write_config", "ranking_changes", "Spec", "MODELS", "EMBEDDER",
+           "RERANKER"]
 
 EMBEDDER = "embedder"
 RERANKER = "reranker"
@@ -55,10 +59,12 @@ class Spec:
     revision: str
     kind: str
     max_length: int
+    query_prefix: str = ""
 
 
 MODELS = {
-    "bge-small-en-v1.5": Spec("BAAI/bge-small-en-v1.5", "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a", EMBEDDER, 512),
+    "bge-small-en-v1.5": Spec("BAAI/bge-small-en-v1.5", "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a", EMBEDDER, 512,
+                              "Represent this sentence for searching relevant passages: "),
     "gte-modernbert-base": Spec("Alibaba-NLP/gte-modernbert-base", "e7f32e3c00f91d699e8c43b53106206bcc72bb22",
                                 EMBEDDER, 1536),
     "ms-marco-minilm-l6-v2": Spec("cross-encoder/ms-marco-MiniLM-L6-v2", "233902d25c440f23af6f7d6e94d2946bac0bee0a",
@@ -215,6 +221,11 @@ def write_bundle(name: str, spec: Spec, model_dir: Path, onnx: Path, out: Path) 
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(onnx, out / "model.onnx")
     shutil.copyfile(model_dir / "tokenizer.json", out / "tokenizer.json")
+    return write_config(name, spec, model_dir, out)
+
+
+def write_config(name: str, spec: Spec, model_dir: Path, out: Path) -> dict:
+    """Write model.json beside the bundle's model.onnx, naming the model by that file's hash."""
     config: dict = {
         "model": model_id(out / "model.onnx"),
         "name": name,
@@ -226,6 +237,7 @@ def write_bundle(name: str, spec: Spec, model_dir: Path, onnx: Path, out: Path) 
     }
     if spec.kind == EMBEDDER:
         config["dimensions"] = AutoConfig.from_pretrained(model_dir).hidden_size
+        config["query_prefix"] = spec.query_prefix
     (out / "model.json").write_text(json.dumps(config, indent=2) + "\n")
     return config
 
@@ -237,12 +249,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dataset", type=Path, default=Path("data/dataset"))
     parser.add_argument("--out", type=Path, default=Path("models/retrieval"))
     parser.add_argument("--results", type=Path, default=Path("data/results"))
+    parser.add_argument("--config-only", action="store_true",
+                        help="rewrite model.json beside each existing model.onnx, keeping its bytes and its id")
     args = parser.parse_args(argv)
     rows = split_rows(args.dataset, "temporal_test")
     for name in args.name or sorted(MODELS):
         spec = MODELS[name]
         model_dir = Path(snapshot_download(spec.checkpoint, revision=spec.revision,
                                            allow_patterns=["*.json", "*.safetensors", "*.txt"]))
+        if args.config_only:
+            print(json.dumps(write_config(name, spec, model_dir, args.out / name), indent=2), flush=True)
+            continue
         onnx = args.out / f"{name}.onnx"
         export(model_dir, spec.kind, onnx, spec.max_length)
         config = write_bundle(name, spec, model_dir, onnx, args.out / name)

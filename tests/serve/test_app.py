@@ -31,16 +31,12 @@ class FakeEmbedder:
     def embed(self, postings):
         return [[float(len(posting["title"])), 0.0] for posting in postings]
 
-
-class FakeReranker:
-    model = "r1"
-
-    def score(self, query, postings):
-        return [float(posting["title"] == query["title"]) for posting in postings]
+    def embed_queries(self, queries):
+        return [[0.0, float(len(query))] for query in queries]
 
 
-def app(classifier=None, embedder=None, reranker=None):
-    return create_app(classifier or FakeClassifier(), embedder or FakeEmbedder(), reranker or FakeReranker())
+def app(classifier=None, embedder=None):
+    return create_app(classifier or FakeClassifier(), embedder or FakeEmbedder())
 
 
 def request(*lanes):
@@ -91,28 +87,26 @@ def test_embed_returns_a_vector_per_posting_under_the_bundle_id():
     assert response.json() == {"model": "e1", "embeddings": [[3.0, 0.0], [13.0, 0.0]]}
 
 
-def test_rerank_returns_a_score_per_posting_under_the_bundle_id():
-    query = {"title": "SRE", "description": "Go"}
-    postings = [{"title": "Data Engineer", "description": "SQL"}, {"title": "SRE", "description": "Rust"}]
-    response = TestClient(app()).post("/rerank", json={"query": query, "postings": postings})
+def test_embed_query_returns_a_vector_per_query_under_the_bundle_id():
+    response = TestClient(app()).post("/embed/query", json={"queries": ["python roles", "sre"]})
     assert response.status_code == 200
-    assert response.json() == {"model": "r1", "scores": [0.0, 1.0]}
+    assert response.json() == {"model": "e1", "embeddings": [[0.0, 12.0], [0.0, 3.0]]}
 
 
-def test_a_posting_without_a_description_is_refused():
+def test_a_posting_without_a_description_or_a_query_that_is_not_text_is_refused():
     client = TestClient(app())
     posting = {"title": "SRE"}
     assert client.post("/embed", json={"postings": [posting]}).status_code == 422
-    assert client.post("/rerank", json={"query": posting, "postings": []}).status_code == 422
+    assert client.post("/embed/query", json={"queries": [{"title": "SRE"}]}).status_code == 422
 
 
 def test_the_metrics_time_each_route():
     client = TestClient(app())
     client.post("/embed", json={"postings": [{"title": "SRE", "description": "Go"}]})
-    client.post("/rerank", json={"query": {"title": "SRE", "description": "Go"}, "postings": []})
+    client.post("/embed/query", json={"queries": ["sre"]})
     text = client.get("/metrics").text
     assert "embed_request_seconds_count 1.0" in text
-    assert "rerank_request_seconds_count 1.0" in text
+    assert "embed_query_request_seconds_count 1.0" in text
 
 
 class Running:
@@ -130,7 +124,7 @@ class Running:
             self.running -= 1
 
 
-def test_classify_embed_and_rerank_share_one_model_lock():
+def test_classify_and_both_embed_routes_share_one_model_lock():
     running = Running()
 
     class Classifier(FakeClassifier):
@@ -143,17 +137,16 @@ def test_classify_embed_and_rerank_share_one_model_lock():
             running.run()
             return super().embed(postings)
 
-    class Reranker(FakeReranker):
-        def score(self, query, postings):
+        def embed_queries(self, queries):
             running.run()
-            return super().score(query, postings)
+            return super().embed_queries(queries)
 
-    client = TestClient(app(Classifier(), Embedder(), Reranker()))
+    client = TestClient(app(Classifier(), Embedder()))
     posting = {"title": "SRE", "description": "Go"}
     calls = [
         lambda: client.post("/classify", json=request("full_time")),
         lambda: client.post("/embed", json={"postings": [posting]}),
-        lambda: client.post("/rerank", json={"query": posting, "postings": [posting]}),
+        lambda: client.post("/embed/query", json={"queries": ["sre"]}),
     ] * 4
     with ThreadPoolExecutor(max_workers=6) as pool:
         statuses = list(pool.map(lambda call: call().status_code, calls))

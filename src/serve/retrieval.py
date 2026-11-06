@@ -1,8 +1,9 @@
-"""The ONNX embedder and reranker the serving image runs, each loaded from a bundle retrieval.export_onnx writes.
+"""The ONNX embedder the serving image runs, loaded from a bundle retrieval.export_onnx writes.
 
 A bundle directory has model.onnx, tokenizer.json, and model.json, which names the model by its hash and carries the
-token length and the pad token. The service forms each posting's text with posting_text, the text the parity check
-read, so no caller rebuilds it. Each model runs one input at a time, the batch the parity check timed, since padding a
+token length, the pad token, and the query prefix. The service forms each posting's text with posting_text, the text
+the parity check read, and puts the bundle's prefix before each search query, the format the retrieval eval measured,
+so no caller rebuilds either. The model runs one input at a time, the batch the parity check timed, since padding a
 batch to its longest row adds attention work.
 """
 
@@ -17,7 +18,7 @@ import onnxruntime as ort
 
 from retrieval.text import posting_text, serving_tokenizer
 
-__all__ = ["Embedder", "Reranker"]
+__all__ = ["Bundle", "Embedder"]
 
 
 class Bundle:
@@ -39,6 +40,11 @@ class Embedder(Bundle):
         """Return each posting's unit-length embedding."""
         return self.embed_texts([posting_text(posting) for posting in postings])
 
+    def embed_queries(self, queries: Sequence[str]) -> list[list[float]]:
+        """Return each search query's unit-length embedding, the bundle's query prefix before it."""
+        prefix = self.config.get("query_prefix", "")
+        return self.embed_texts([prefix + query for query in queries])
+
     def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
         """Return each text's unit-length embedding."""
         embeddings: list[list[float]] = []
@@ -50,22 +56,3 @@ class Embedder(Bundle):
             }
             embeddings.append(self.session.run(["embeddings"], inputs)[0][0].tolist())
         return embeddings
-
-
-class Reranker(Bundle):
-    def score(self, query: dict, postings: Sequence[dict]) -> list[float]:
-        """Return the cross-encoder's score of each posting against the query, higher for a closer match."""
-        return self.score_texts(posting_text(query), [posting_text(posting) for posting in postings])
-
-    def score_texts(self, query: str, texts: Sequence[str]) -> list[float]:
-        """Return the cross-encoder's score of each text against the query text."""
-        scores: list[float] = []
-        for text in texts:
-            encoding = self.tokenizer.encode(query, text)
-            inputs = {
-                "input_ids": np.array([encoding.ids], dtype=np.int64),
-                "attention_mask": np.array([encoding.attention_mask], dtype=np.int64),
-                "token_type_ids": np.array([encoding.type_ids], dtype=np.int64),
-            }
-            scores.append(float(self.session.run(["scores"], inputs)[0][0]))
-        return scores

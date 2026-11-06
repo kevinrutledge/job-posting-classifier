@@ -30,8 +30,8 @@ spec:
             - configMapRef:
                 name: classifier-config
           resources:
-            # with the classifier, embedder, and reranker loaded, a pod settled at about 1.2 GiB after the load test
-            # and peaked at 1,476 MiB of cgroup memory, page cache included, under six concurrent users
+            # with the classifier and embedder loaded, a pod settled at 1.0 to 1.1 GiB after the load test and peaked at
+            # 1,312 MiB of cgroup memory, page cache included, under six concurrent users
             requests:
               cpu: "2"
               memory: 1280Mi
@@ -54,6 +54,12 @@ spec:
               port: http
             periodSeconds: 20
             timeoutSeconds: 5
+          lifecycle:
+            # a stopping pod keeps serving while the Service drops its endpoint, since a request routed to it after
+            # the container exits fails with no route to host, as one did in a load test started during a rollout
+            preStop:
+              sleep:
+                seconds: 5
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

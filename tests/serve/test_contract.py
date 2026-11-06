@@ -1,7 +1,7 @@
-"""The request and response shapes of /embed and /rerank that the pipeline's HTTP adapter is written against.
+"""The request and response shapes of /embed and /embed/query, the contract a client of the service is written against.
 
-A change to a field name, a type, or a required field fails here before it reaches the adapter. The schema titles
-pydantic adds are left out, since no client reads them.
+A change to a field name, a type, or a required field fails here, before a client sees it. The schema titles pydantic
+adds are left out, since no client reads them.
 """
 
 from serve.app import create_app
@@ -9,19 +9,20 @@ from serve.app import create_app
 POSTING = {"type": "object", "required": ["title", "description"],
            "properties": {"title": {"type": "string"}, "description": {"type": "string"}}}
 
+EMBEDDINGS = {"type": "object", "required": ["model", "embeddings"],
+              "properties": {"model": {"type": "string"},
+                             "embeddings": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}}}
+
 CONTRACT = {
     "/embed": (
         {"type": "object", "required": ["postings"],
          "properties": {"postings": {"type": "array", "items": POSTING}}},
-        {"type": "object", "required": ["model", "embeddings"],
-         "properties": {"model": {"type": "string"},
-                        "embeddings": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}}},
+        EMBEDDINGS,
     ),
-    "/rerank": (
-        {"type": "object", "required": ["query", "postings"],
-         "properties": {"query": POSTING, "postings": {"type": "array", "items": POSTING}}},
-        {"type": "object", "required": ["model", "scores"],
-         "properties": {"model": {"type": "string"}, "scores": {"type": "array", "items": {"type": "number"}}}},
+    "/embed/query": (
+        {"type": "object", "required": ["queries"],
+         "properties": {"queries": {"type": "array", "items": {"type": "string"}}}},
+        EMBEDDINGS,
     ),
 }
 
@@ -38,8 +39,8 @@ def resolve(schema, components):
     return resolved
 
 
-def test_the_embed_and_rerank_shapes_match_the_contract():
-    spec = create_app(None, None, None).openapi()
+def test_the_embed_shapes_match_the_contract():
+    spec = create_app(None, None).openapi()
     components = spec["components"]["schemas"]
     for path, (request, response) in CONTRACT.items():
         operation = spec["paths"][path]["post"]

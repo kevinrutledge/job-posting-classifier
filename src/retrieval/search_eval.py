@@ -11,12 +11,14 @@ The systems are BM25, bge-small-en-v1.5, bge with its query prefix on the natura
 query is a document, convex fusion of BM25 with each dense run, and the reranker at depths 20, 30, and 50 over
 the first stage that scored best on the tuning third. A third of the clusters tunes the fusion weight and picks that
 first stage, on nDCG at 10. Every reported number is on the other two thirds, with a 95 percent bootstrap interval
-over clusters and the permutation p against bge alone, the stack step 5 chose.
+over clusters and the permutation p against bge alone, the stack chosen on retrieval.bakeoff's scores.
 
 pool writes, for each natural-language query in evals/search_nl_queries.jsonl, its source and the union of every
-system's top 20 for judging, convex fusion at fixed weights, since tuning needs the judgments, and the reranker over
-the even mix. The score reports what share of each system's top 10 was judged, since an unjudged posting scores as
-not relevant.
+system's top 20 for judging, convex fusion at fixed weights, since tuning needs the judgments, and the reranker at
+depth 50 over convex fusion at weight 0.5 with each dense run, so the reranked rows the scored depths reach are judged.
+The score reports what share of each system's top 10 was judged, since an unjudged posting scores as not relevant,
+and each system's nDCG at 10 on the queries whose words overlap their source posting's text at or under the median
+and above it, since a query sharing its source's words favors BM25.
 
 Corpus vectors are computed on four threads and cached under data/retrieval by bundle id and corpus digest.
 """
@@ -34,16 +36,17 @@ import numpy as np
 
 from evaluate.report import read_jsonl
 from retrieval.corpus import digest, read_corpus
+from retrieval.reranker import Reranker
 from retrieval.stats import cluster_bootstrap, cluster_permutation, per_query, split_by_cluster
-from retrieval.systems import RunScores, bm25_runs, convex, dense_runs, ranked, rerank_runs
+from retrieval.systems import WORDS, RunScores, bm25_runs, convex, dense_runs, ranked, rerank_runs
 from retrieval.text import posting_text
-from serve.retrieval import Embedder, Reranker
+from serve.retrieval import Embedder
 
-__all__ = ["main", "QuerySet", "copy_clusters", "posting_set", "nl_set", "tune_weight", "judged_share", "pool_rows"]
+__all__ = ["main", "QuerySet", "copy_clusters", "posting_set", "nl_set", "tune_weight", "judged_share", "pool_rows",
+           "overlap", "overlap_slices"]
 
 EMBEDDER = "bge-small-en-v1.5"
 RERANKER = "ms-marco-minilm-l6-v2"
-PREFIX = "Represent this sentence for searching relevant passages: "
 WEIGHTS = tuple(step / 10 for step in range(11))
 POOL_WEIGHTS = (0.2, 0.5, 0.8)
 DEPTHS = (20, 30, 50)
@@ -63,6 +66,7 @@ class QuerySet:
     own: dict[str, str]
     judged: dict[str, set[str]]
     dropped: int
+    sources: dict[str, str]
 
 
 def copy_clusters(search_queries: Sequence[dict]) -> dict[str, str]:
@@ -85,6 +89,7 @@ def posting_set(search_queries: Sequence[dict], by_url: Mapping[str, dict]) -> Q
         own={url: url for url in queries},
         judged={row["query"]: set(row["relevant"]) for row in search_queries},
         dropped=0,
+        sources={url: url for url in queries},
     )
 
 
@@ -98,6 +103,7 @@ def nl_set(rows: Sequence[dict], cluster_of: Mapping[str, str]) -> QuerySet:
         own={},
         judged={row["id"]: set(row["judged"]) for row in kept},
         dropped=len(rows) - len(kept),
+        sources={row["id"]: row["source"] for row in kept},
     )
 
 
@@ -118,6 +124,26 @@ def judged_share(run: RunScores, judged: Mapping[str, set[str]], queries: Sequen
     """Return the share of the run's top depth across the queries that was judged."""
     top = [(query, url) for query in queries for url in ranked(run[query])[:depth]]
     return sum(url in judged[query] for query, url in top) / len(top)
+
+
+def overlap(query: str, source: str) -> float:
+    """Return the share of the query's distinct words that its source posting's text has."""
+    words = set(WORDS.findall(query.lower()))
+    return len(words & set(WORDS.findall(source.lower()))) / len(words)
+
+
+def overlap_slices(values: Mapping[str, Mapping[str, float]], overlaps: Mapping[str, float]) -> dict:
+    """Return each system's mean on the queries at or under the median overlap and on those above it."""
+    median = float(np.median(list(overlaps.values())))
+    low = [query for query in overlaps if overlaps[query] <= median]
+    high = [query for query in overlaps if overlaps[query] > median]
+    slices: dict = {"median": median, "low_queries": len(low), "high_queries": len(high), "systems": {}}
+    for system, per_query_values in values.items():
+        slices["systems"][system] = {
+            "low": float(np.mean([per_query_values[query] for query in low])),
+            "high": float(np.mean([per_query_values[query] for query in high])) if high else None,
+        }
+    return slices
 
 
 def pool_rows(queries: Sequence[dict], runs: Mapping[str, RunScores], depth: int = POOL_DEPTH) -> list[dict]:
@@ -161,7 +187,7 @@ def dense_variants(name: str, qset: QuerySet, embedder: Embedder, vectors: np.nd
         return {"bge": {query: vectors[position[query]] for query in qset.texts}}
     queries = list(qset.texts)
     plain = np.array(embedder.embed_texts([qset.texts[query] for query in queries]), dtype=np.float32)
-    prefixed = np.array(embedder.embed_texts([PREFIX + qset.texts[query] for query in queries]), dtype=np.float32)
+    prefixed = np.array(embedder.embed_queries([qset.texts[query] for query in queries]), dtype=np.float32)
     return {"bge": dict(zip(queries, plain, strict=True)), "bge prefix": dict(zip(queries, prefixed, strict=True))}
 
 
@@ -209,9 +235,13 @@ def score_set(name: str, qset: QuerySet, corpus: Sequence[dict], vectors: np.nda
         if name == "nl":
             entry["judged_at_10"] = judged_share(runs[system], qset.judged, test)
         systems[system] = entry
-    return {"queries": len(qset.texts), "dropped": qset.dropped, "tune_queries": len(tune), "test_queries": len(test),
-            "test_clusters": len(set(clusters.values())), "tuned": tuned, "tune_means": tune_means,
-            "first_stage": first_stage, "systems": systems}
+    report: dict = {}
+    if name == "nl":
+        overlaps = {query: overlap(qset.texts[query], posting_text(by_url[qset.sources[query]])) for query in test}
+        report["overlap"] = overlap_slices({system: values[system][TUNE_METRIC] for system in runs}, overlaps)
+    return {**report, "queries": len(qset.texts), "dropped": qset.dropped, "tune_queries": len(tune),
+            "test_queries": len(test), "test_clusters": len(set(clusters.values())), "tuned": tuned,
+            "tune_means": tune_means, "first_stage": first_stage, "systems": systems}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -235,15 +265,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "pool":
         queries = read_jsonl(evals / "search_nl_queries.jsonl")
         texts = {query["id"]: query["query"] for query in queries}
-        qset = QuerySet(texts, {}, {}, {}, {}, 0)
+        qset = QuerySet(texts, {}, {}, {}, {}, 0, {})
         urls = [row["job_url"] for row in corpus]
         position = {url: index for index, url in enumerate(urls)}
         runs: dict[str, RunScores] = {"bm25": bm25_runs(corpus, texts)}
+        score = memoized(reranker, texts, by_url)
         for dense_name, query_vectors in dense_variants("nl", qset, embedder, vectors, position).items():
             runs[dense_name] = dense_runs(vectors, urls, query_vectors)
             for weight in POOL_WEIGHTS:
                 runs[f"convex {dense_name} {weight}"] = convex(runs["bm25"], runs[dense_name], weight)
-        runs["rerank"] = rerank_runs(runs["convex bge prefix 0.5"], memoized(reranker, texts, by_url), POOL_DEPTH)
+            runs[f"rerank {dense_name}"] = rerank_runs(runs[f"convex {dense_name} 0.5"], score, max(DEPTHS))
         rows = pool_rows(queries, runs)
         args.pool.write_text("".join(json.dumps(row) + "\n" for row in rows))
         sizes = [len(row["candidates"]) for row in rows]

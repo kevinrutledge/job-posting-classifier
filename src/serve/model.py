@@ -1,6 +1,6 @@
 """The ONNX classifier the serving image runs, with the cascade rule that decides which reads it answers.
 
-A bundle directory holds model.onnx, tokenizer.json, and serving.json, which carries the temperature and, for each lane
+A bundle directory has model.onnx, tokenizer.json, and serving.json, which carries the temperature and, for each lane
 the cascade answers, the low and high thresholds. A posting in a lane serving.json names no thresholds for is deferred
 without running the model, as an internship is, since the internship lane stays on Haiku. The model runs one posting
 at a time: on two CPU threads, batch 1 ran at 0.71 seconds a posting with a 0.89 GiB peak, and batch 8 at 1.19

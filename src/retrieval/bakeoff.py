@@ -3,9 +3,9 @@
 The corpus is the 250 labeled postings in evals/same_posting_postings.jsonl and a seeded sample of 2,000 dataset rows
 as distractors, leaving out a row whose url or description is one of the 250, since an unlabeled copy of a query would
 score as a miss. Every labeled posting is a query, its own row left out of its results. BM25 is SQLite FTS5's over the
-title and the description, the index the pipeline stores, queried with the OR of the query's distinct words. Each
-embedder ranks by cosine. RRF fuses BM25's top 100 with an embedder's at k = 60, and the reranker rescores the fused
-top 50, the rest kept below them in fused order.
+title and the description, queried with the OR of the query's distinct words. Each embedder ranks by cosine. RRF fuses
+BM25's top 100 with an embedder's at k = 60, and the reranker rescores the fused top 50, the rest kept below them in
+fused order.
 
 Two tasks read the rankings. The search queries in evals/search_queries.jsonl are scored with ranx, recall at 10 and
 50, MRR, and nDCG at 10, each system against the others by Fisher's randomization test. The 252 labeled pairs are
@@ -37,8 +37,9 @@ import numpy as np
 from ranx import Qrels, Run, compare
 
 from evaluate.report import SPLITS, read_jsonl, split_rows
+from retrieval.reranker import Reranker
 from retrieval.systems import POOL, RunScores, bm25_runs, dense_runs, ranked, rerank_runs, rrf
-from serve.retrieval import Embedder, Reranker
+from serve.retrieval import Embedder
 
 __all__ = ["main", "corpus_rows", "pair_ranks", "zero_false_joins", "auc"]
 
