@@ -11,7 +11,8 @@ The systems are BM25, bge-small-en-v1.5, bge with its query prefix on the natura
 query is a document, convex fusion of BM25 with each dense run, and the reranker at depths 20, 30, and 50 over
 the first stage that scored best on the tuning third. A third of the clusters tunes the fusion weight and picks that
 first stage, on nDCG at 10. Every reported number is on the other two thirds, with a 95 percent bootstrap interval
-over clusters and the permutation p against bge alone, the stack chosen on retrieval.bakeoff's scores.
+over clusters and the permutation p against bge alone, the stack chosen on retrieval.bakeoff's scores, and against
+BM25 alone, the lexical stack fusion has to beat.
 
 pool writes, for each natural-language query in evals/search_nl_queries.jsonl, its source and the union of every
 system's top 20 for judging, convex fusion at fixed weights, since tuning needs the judgments, and the reranker at
@@ -20,7 +21,10 @@ The score reports what share of each system's top 10 was judged, since an unjudg
 and each system's nDCG at 10 on the queries whose words overlap their source posting's text at or under the median
 and above it, since a query sharing its source's words favors BM25.
 
-Corpus vectors are computed on four threads and cached under data/retrieval by bundle id and corpus digest.
+The distractors' text is read from SNAPSHOT, the frozen copy of the pipeline's database the agent evals read, since
+the bodies stage rewrites a stored description. A run refuses a corpus whose digest differs from CORPUS_DIGEST, the
+corpus the judgments were read on, so a new corpus waits for its pool to be judged again. Corpus vectors are computed
+on four threads and cached under data/retrieval by bundle id and corpus digest.
 """
 
 from __future__ import annotations
@@ -54,8 +58,10 @@ POOL_DEPTH = 20
 TUNE_SHARE = 1 / 3
 TUNE_METRIC = "ndcg@10"
 METRICS = ("recall@10", "recall@50", "mrr@100", "ndcg@10")
-BASELINE = "bge"
+BASELINES = ("bge", "bm25")
 CORPUS_THREADS = 4
+SNAPSHOT = Path("data/snapshots/jobs-2026-11-06.db")
+CORPUS_DIGEST = "886b8843f9729c71"
 
 
 @dataclass(frozen=True)
@@ -227,9 +233,11 @@ def score_set(name: str, qset: QuerySet, corpus: Sequence[dict], vectors: np.nda
     systems: dict = {}
     for system in runs:
         entry: dict = {metric: interval(values[system][metric], clusters) for metric in METRICS}
-        if system != BASELINE:
-            entry["p_vs_bge"] = {
-                metric: cluster_permutation(values[system][metric], values[BASELINE][metric], clusters)
+        for baseline in BASELINES:
+            if system == baseline:
+                continue
+            entry[f"p_vs_{baseline}"] = {
+                metric: cluster_permutation(values[system][metric], values[baseline][metric], clusters)
                 for metric in METRICS
             }
         if name == "nl":
@@ -248,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("action", choices=["pool", "score"])
     parser.add_argument("--pipeline", type=Path, default=Path("../job-search-automation"))
+    parser.add_argument("--db", type=Path, help="the database the distractors are read from, the pipeline's SNAPSHOT")
     parser.add_argument("--bundles", type=Path, default=Path("models/retrieval"))
     parser.add_argument("--cache", type=Path, default=Path("data/retrieval"))
     parser.add_argument("--pool", type=Path, default=Path("data/results/search_nl_pool.jsonl"))
@@ -255,7 +264,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     evals = args.pipeline / "evals"
-    corpus = read_corpus(evals, args.pipeline / "data" / "jobs.db")
+    corpus = read_corpus(evals, args.db or args.pipeline / SNAPSHOT)
+    if digest(corpus) != CORPUS_DIGEST:
+        raise SystemExit(f"the corpus digest is {digest(corpus)}, the judgments were read on {CORPUS_DIGEST}")
     embedder = Embedder(args.bundles / EMBEDDER, CORPUS_THREADS)
     reranker = Reranker(args.bundles / RERANKER, CORPUS_THREADS)
     vectors = corpus_vectors(embedder, corpus, args.cache)
