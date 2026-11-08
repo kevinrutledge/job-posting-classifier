@@ -51,3 +51,9 @@ def test_a_model_with_scores_reports_the_ranking_metrics(tmp_path):
     assert results["test/full_time"]["roc_auc"] == 1.0
     assert results["test/internship"]["roc_auc"] is None
     assert "roc" in format_table(results).splitlines()[0]
+
+
+def test_a_slow_model_scores_only_the_sets_it_names(tmp_path):
+    dataset, evals = make_sets(tmp_path)
+    results = report(dataset, evals, predict_rows, splits=("dev",), hand_sets=())
+    assert set(results) == {"dev/full_time", "dev/internship", "dev/full_time_hard"}

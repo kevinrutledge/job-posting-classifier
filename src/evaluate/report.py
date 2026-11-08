@@ -51,17 +51,21 @@ def score_rows(rows: list[Row], predict: Callable[[list[Row]], Sequence[bool]],
 
 
 def report(dataset: Path, evals: Path, predict: Callable[[list[Row]], Sequence[bool]],
-           scores: Callable[[list[Row]], Sequence[float]] | None = None) -> dict[str, dict]:
-    """Score a model's predictions, and its scores where it has them, on every row set the repo reports."""
+           scores: Callable[[list[Row]], Sequence[float]] | None = None, splits: Sequence[str] = SPLITS,
+           hand_sets: Sequence[tuple[str, str]] = HAND_SETS) -> dict[str, dict]:
+    """Score a model's predictions, and its scores where it has them, on the row sets the repo reports.
+
+    A model that reads each posting slowly passes fewer splits or hand sets, and every model scores a set the same way.
+    """
     results: dict[str, dict] = {}
-    for split in SPLITS:
+    for split in splits:
         rows = split_rows(dataset, split)
         for lane in ("full_time", "internship"):
             lane_rows = [row for row in rows if row["lane"] == lane]
             results[f"{split}/{lane}"] = score_rows(lane_rows, predict, scores)
         hard = [row for row in rows if row["lane"] == "full_time" and not names_level(row["title"])]
         results[f"{split}/full_time_hard"] = score_rows(hard, predict, scores)
-    for name, lane in HAND_SETS:
+    for name, lane in hand_sets:
         results[f"hand/{name.removesuffix('.jsonl')}"] = score_rows(hand_rows(evals, name, lane), predict, scores)
     return results
 
