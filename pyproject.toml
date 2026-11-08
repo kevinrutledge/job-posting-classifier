@@ -37,6 +37,10 @@ serve = [
     "tokenizers>=0.23.3",
     "uvicorn>=0.54.0",
 ]
+# the LoRA fine-tune through MLX, which runs on Apple silicon alone
+lora = [
+    "mlx-lm>=0.32.2 ; sys_platform == 'darwin'",
+]
 
 [tool.uv]
 # an application run from src/, not a package to build or install
@@ -61,7 +65,7 @@ files = ["src"]
 
 [[tool.mypy.overrides]]
 # libraries that ship no type information
-module = ["sklearn.*", "scipy.*", "keras.*", "tensorflow.*", "onnxruntime.*", "ranx.*"]
+module = ["sklearn.*", "scipy.*", "keras.*", "tensorflow.*", "onnxruntime.*", "ranx.*", "mlx.*", "mlx_lm.*"]
 ignore_missing_imports = true
 
 # torch on Linux from PyTorch's CPU index, since the PyPI wheel pulls the CUDA libraries a CPU runner cannot use
