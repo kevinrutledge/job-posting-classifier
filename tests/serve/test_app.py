@@ -1,3 +1,5 @@
+import json
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -98,6 +100,27 @@ def test_a_posting_without_a_description_or_a_query_that_is_not_text_is_refused(
     posting = {"title": "SRE"}
     assert client.post("/embed", json={"postings": [posting]}).status_code == 422
     assert client.post("/embed/query", json={"queries": [{"title": "SRE"}]}).status_code == 422
+
+
+def test_each_request_is_counted_by_route_and_status():
+    """Availability is answered requests by status, so a refused request and an unknown path each count."""
+    client = TestClient(app())
+    client.post("/classify", json=request("full_time"))
+    client.post("/classify", json=request("contract"))
+    client.get("/no-such-route")
+    text = client.get("/metrics").text
+    assert 'http_requests_total{route="/classify",status="200"} 1.0' in text
+    assert 'http_requests_total{route="/classify",status="422"} 1.0' in text
+    assert 'http_requests_total{route="unmatched",status="404"} 1.0' in text
+
+
+def test_each_request_is_logged_as_one_json_line(caplog):
+    client = TestClient(app())
+    with caplog.at_level(logging.INFO, logger="serve.requests"):
+        client.post("/classify", json=request("full_time"))
+    (line,) = [json.loads(record.getMessage()) for record in caplog.records if record.name == "serve.requests"]
+    assert (line["method"], line["route"], line["status"]) == ("POST", "/classify", 200)
+    assert line["latency_ms"] >= 0
 
 
 def test_the_metrics_time_each_route():

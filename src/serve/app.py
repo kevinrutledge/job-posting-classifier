@@ -6,7 +6,10 @@ posting's embedding, and POST /embed/query each search query's, the bundle's que
 of the bundle that answered, so a stored vector names the model that made it and a search can refuse vectors from
 another. /version returns the classifier's id with the label fingerprints and the split cutoff it was trained on.
 /healthz answers while the process is up, /readyz once the models have loaded, and /metrics exposes request latency
-per route, postings by lane and decision, and the batch size for Prometheus.
+per route, postings by lane and decision, the batch size, and requests by route and status for Prometheus. Each
+request is also logged as one JSON line with its method, route, status, and latency, so the server's side of an
+outage or a slow request shows in the pod's log, where the pipeline sees only its own calls. A path no route matches
+is counted under unmatched, so a scan of unknown paths cannot grow the metric's labels.
 build() reads the bundles from BUNDLE and EMBEDDER_BUNDLE and the ONNX Runtime thread count from THREADS, for
 uvicorn's --factory.
 
@@ -18,6 +21,8 @@ Requests queue instead, and the HPA adds pods for the queue.
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import threading
 import time
@@ -26,7 +31,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Literal, Protocol
 
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Histogram, generate_latest
 from pydantic import BaseModel
 
@@ -96,7 +101,28 @@ def create_app(classifier: Answers, embedder: Embeds) -> FastAPI:
                            buckets=(1, 2, 4, 8, 16, 32, 64, 128))
     decisions = Counter("classify_decisions", "Postings answered, by lane and decision", ["lane", "decision"],
                         registry=registry)
+    answered = Counter("http_requests", "Requests answered, by route and status", ["route", "status"],
+                       registry=registry)
+    log = logging.getLogger("serve.requests")
     model_lock = threading.Lock()
+
+    @app.middleware("http")
+    async def record_request(request: Request, call_next):
+        started = time.perf_counter()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+        finally:
+            route = "unmatched"
+            matched = request.scope.get("route")
+            if matched is not None:
+                route = matched.path
+            latency_ms = (time.perf_counter() - started) * 1000
+            answered.labels(route, str(status)).inc()
+            log.info(json.dumps({"method": request.method, "route": route, "status": status,
+                                 "latency_ms": round(latency_ms, 1)}))
+        return response
 
     @app.post("/classify")
     def classify(request: ClassifyRequest) -> dict:
@@ -147,6 +173,7 @@ def create_app(classifier: Answers, embedder: Embeds) -> FastAPI:
 
 
 def build() -> FastAPI:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     threads = int(os.environ["THREADS"])
     return create_app(Classifier(Path(os.environ["BUNDLE"]), threads),
                       Embedder(Path(os.environ["EMBEDDER_BUNDLE"]), threads))
