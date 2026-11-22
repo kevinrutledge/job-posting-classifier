@@ -12,7 +12,7 @@ configMapGenerator:
       - THREADS=2
 images:
   - name: job-posting-classifier
-    newTag: dev
+    newTag: dc44637
 labels:
   - pairs:
       app.kubernetes.io/name: job-posting-classifier
