@@ -48,7 +48,7 @@ def export(model_dir: Path, out: Path) -> None:
     sequence = torch.export.Dim("sequence", min=2, max=MAX_LENGTH)
     out.parent.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(
-        Logits(model),
+        Logits(model).eval(),
         (input_ids, attention_mask),
         str(out),
         input_names=["input_ids", "attention_mask"],
