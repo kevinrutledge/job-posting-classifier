@@ -3,7 +3,8 @@
 The pipeline's database is opened read only. A row is exported when Haiku read it under the pipeline's current
 full-time or internship prompt, since a row under an older prompt carries the misses that prompt was changed to fix,
 and a curated row was stamped from its title rather than read from its text. Every posting in the hand-labeled sets is
-left out, along with every row sharing its dedup_key or its description, so the hand labels stay a clean final test.
+left out, along with every row sharing its dedup_key or its description, so the hand labels stay a clean final test,
+and so is every posting in the pipeline's gold sample, the owner's labels the promotion gates read.
 Rows that share a description or a dedup_key form one group, and a group lands in one split, so a repost never sits on
 both sides of a split.
 """
@@ -99,6 +100,16 @@ def read_eval_postings(evals: Path) -> list[dict]:
     return postings
 
 
+def read_gold_postings(database: Path) -> list[dict]:
+    """Return every posting the pipeline's gold sample drew, labeled or not, with its stored description."""
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    rows = connection.execute(
+        "select distinct j.job_url, j.description from gold_labels g join jobs j on j.job_url = g.job_url"
+    ).fetchall()
+    connection.close()
+    return [{"job_url": url, "description": description} for url, description in rows]
+
+
 def eval_exclusions(postings: Iterable[dict], database: Path) -> tuple[set[str], set[str], set[str]]:
     """Return the eval postings' urls, their stored dedup_keys, and their description hashes."""
     urls = {posting["job_url"] for posting in postings}
@@ -156,7 +167,7 @@ def export(database: Path, evals: Path, out: Path, fingerprints: tuple[str, str]
     """Write one JSONL file per split and a manifest, and return the manifest."""
     full_time, internship = fingerprints
     rows = read_rows(database, full_time, internship)
-    urls, keys, hashes = eval_exclusions(read_eval_postings(evals), database)
+    urls, keys, hashes = eval_exclusions(read_eval_postings(evals) + read_gold_postings(database), database)
     kept = [row for row in rows if not is_eval_twin(row, urls, keys, hashes)]
     groups = group_rows(kept)
 

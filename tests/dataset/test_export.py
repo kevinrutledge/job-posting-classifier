@@ -9,8 +9,10 @@ INTERNSHIP = "in-current"
 LONG = "Build data pipelines in Python and SQL for the analytics team. " * 3
 
 
-def make_database(path: Path, rows: list[dict]) -> Path:
+def make_database(path: Path, rows: list[dict], gold: tuple[str, ...] = ()) -> Path:
     connection = sqlite3.connect(path)
+    connection.execute("create table gold_labels (batch_id integer, job_url text)")
+    connection.executemany("insert into gold_labels values (1, ?)", [(url,) for url in gold])
     connection.execute(
         "create table jobs (job_url text primary key, title text, company_name text, site text, description text,"
         " dedup_key text, first_seen_at text)"
@@ -50,8 +52,11 @@ def exported(out: Path) -> dict[str, list[dict]]:
     return splits
 
 
-def run(tmp_path: Path, rows: list[dict], evals: list[dict] | None = None, cutoff: str = "2026-10-28"):
-    database = make_database(tmp_path / "jobs.db", rows)
+def run(
+    tmp_path: Path, rows: list[dict], evals: list[dict] | None = None, cutoff: str = "2026-10-28",
+    gold: tuple[str, ...] = (),
+):
+    database = make_database(tmp_path / "jobs.db", rows, gold)
     evals_dir = make_evals(tmp_path / "evals", evals or [])
     manifest = export(database, evals_dir, tmp_path / "out", (FULL_TIME, INTERNSHIP), cutoff)
     return manifest, exported(tmp_path / "out")
@@ -88,6 +93,19 @@ def test_eval_postings_and_their_twins_are_left_out(tmp_path):
         {"url": "kept", "description": LONG + "kept"},
     ]
     manifest, splits = run(tmp_path, rows, evals=[{"job_url": "eval", "description": LONG + "eval"}])
+    assert all_urls(splits) == {"kept"}
+    assert manifest["eval_twins_dropped"] == 3
+
+
+def test_gold_postings_and_their_twins_are_left_out(tmp_path):
+    """The promotion gates read the owner's gold labels as an evaluation set, so no gold posting or copy may train."""
+    rows = [
+        {"url": "gold", "description": LONG + "gold", "key": "acme|de"},
+        {"url": "same-key", "description": LONG + "other", "key": "acme|de"},
+        {"url": "same-text", "description": "  " + LONG + "gold  "},
+        {"url": "kept", "description": LONG + "kept"},
+    ]
+    manifest, splits = run(tmp_path, rows, gold=("gold",))
     assert all_urls(splits) == {"kept"}
     assert manifest["eval_twins_dropped"] == 3
 
