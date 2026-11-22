@@ -3,7 +3,11 @@ kind: Service
 metadata:
   name: classifier
 spec:
+  # NodePort so OrbStack publishes the Service on the Mac's localhost: macOS refuses a launchd job's connections to the
+  # cluster's 192.168.194.x addresses with No route to host and allows loopback, and the pipeline's daily run is one
+  type: NodePort
   ports:
     - name: http
       port: 80
       targetPort: http
+      nodePort: 30080
