@@ -4,7 +4,8 @@ The PyTorch checkpoint the bundle came from is not kept, and the bundle is what 
 the ONNX model through serve.model.Classifier, the code the image runs. A row's probability is its logit margin through
 the bundle's temperature, the number the served cascade thresholds. The decision threshold maximizes F1 on the dataset's
 dev split, the same rule and rows the baselines choose theirs on. Train is not scored, since the bundle trained on part
-of an earlier train split and the rows say nothing about how it generalizes.
+of an earlier train split and the rows say nothing about how it generalizes. Each row's probability is kept by url in a
+file of its own, so a paired comparison with another model reads them without the two hours the bundle takes to score.
 """
 
 from __future__ import annotations
@@ -43,8 +44,8 @@ def probabilities(classifier: Margins, rows: Sequence[Row]) -> np.ndarray:
 
 def score_bundle(classifier: Margins, dataset: Path, evals: Path, splits: Sequence[str] = SPLITS,
                  hand_sets: Sequence[tuple[str, str]] = HAND_SETS) -> dict:
-    """Return the bundle's run record: its model id, the dataset it read, the dev threshold, and every row set's
-    metrics."""
+    """Return the bundle's run record: its model id, the dataset it read, the dev threshold, every row set's metrics,
+    and each row's probability by url."""
     dev = split_rows(dataset, "dev")
     threshold = best_threshold([row["label"] for row in dev], probabilities(classifier, dev))
     cache: dict[str, float] = {}
@@ -66,6 +67,7 @@ def score_bundle(classifier: Margins, dataset: Path, evals: Path, splits: Sequen
                                                          "files", "code")},
         "threshold": threshold,
         "results": report(dataset, evals, predict, scores, splits=splits, hand_sets=hand_sets),
+        "scores": cache,
     }
 
 
@@ -75,9 +77,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dataset", type=Path, default=Path("data/datasets/jobs-2026-11-22"))
     parser.add_argument("--evals", type=Path, default=Path("../job-search-automation/evals"))
     parser.add_argument("--out", type=Path, default=Path("data/results/serving_bundle.json"))
+    parser.add_argument("--scores", type=Path, default=Path("data/results/serving_bundle_scores.json"))
     args = parser.parse_args(argv)
     run = score_bundle(Classifier(args.bundle, THREADS), args.dataset, args.evals)
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.scores.write_text(json.dumps({"model": run["model"], "threshold": run["threshold"],
+                                       "scores": run.pop("scores")}) + "\n")
     args.out.write_text(json.dumps(run, indent=2) + "\n")
     print(f"bundle {run['model']}, dev threshold {run['threshold']:.3f}")
     print(format_table(run["results"]))

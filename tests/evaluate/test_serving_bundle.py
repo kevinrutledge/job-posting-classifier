@@ -1,6 +1,7 @@
 import json
 
 import numpy as np
+import pytest
 
 from evaluate.serving_bundle import probabilities, score_bundle
 
@@ -40,3 +41,4 @@ def test_the_bundle_is_scored_on_the_named_splits_with_a_dev_threshold(tmp_path)
     assert run["dataset"]["database_sha256"] == "abc"
     assert run["results"]["test/full_time"]["f1"] == 1.0
     assert 0 < run["threshold"] < 1
+    assert run["scores"] == pytest.approx({"a": 1 / (1 + np.exp(-2.0)), "b": 1 / (1 + np.exp(2.0))})
