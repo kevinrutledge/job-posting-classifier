@@ -7,6 +7,11 @@ left out, along with every row sharing its dedup_key or its description, so the 
 and so is every posting in the pipeline's gold sample, the owner's labels the promotion gates read.
 Rows that share a description or a dedup_key form one group, and a group lands in one split, so a repost never sits on
 both sides of a split.
+
+The pipeline's database changes with every read, so the manifest pins what an export came from and what it wrote: the
+database file's SHA-256, each split file's SHA-256, and the commit of this repo's code. Exporting from a frozen
+snapshot under the pipeline's data/snapshots/ with --db, and committing the manifest with --record, makes any result
+trained or scored on the splits reproducible from a committed file.
 """
 
 from __future__ import annotations
@@ -22,7 +27,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-__all__ = ["main", "export", "Row", "current_fingerprints", "text_hash", "group_rows", "assign_split"]
+__all__ = ["main", "export", "Row", "current_fingerprints", "text_hash", "group_rows", "assign_split", "file_sha256",
+           "code_state"]
 
 READ_VIA = ("sub-haiku", "api-haiku")
 MIN_DESCRIPTION = 50
@@ -163,6 +169,22 @@ def assign_split(group_url: str, group_first_seen: str, cutoff: str) -> str:
     raise AssertionError("the split shares sum to 100")
 
 
+def file_sha256(path: Path) -> str:
+    """Return a file's SHA-256, read in chunks since a database snapshot runs to gigabytes."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def code_state() -> dict:
+    """Return this repo's commit and whether its tree has uncommitted changes, which the commit would not pin."""
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    status = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True, check=True).stdout
+    return {"commit": commit, "dirty": bool(status.strip())}
+
+
 def export(database: Path, evals: Path, out: Path, fingerprints: tuple[str, str], cutoff: str) -> dict:
     """Write one JSONL file per split and a manifest, and return the manifest."""
     full_time, internship = fingerprints
@@ -195,6 +217,8 @@ def export(database: Path, evals: Path, out: Path, fingerprints: tuple[str, str]
         handle.close()
 
     manifest = {
+        "database": database.name,
+        "database_sha256": file_sha256(database),
         "fingerprints": {"full_time": full_time, "internship": internship},
         "cutoff": cutoff,
         "read": len(rows),
@@ -202,6 +226,7 @@ def export(database: Path, evals: Path, out: Path, fingerprints: tuple[str, str]
         "groups": len(earliest),
         "splits": counts,
         "lanes": lanes,
+        "files": {name: file_sha256(out / f"{name}.jsonl") for name in ("train", "dev", "test", "temporal_test")},
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
@@ -212,12 +237,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pipeline", type=Path, default=Path("../job-search-automation"))
     parser.add_argument("--out", type=Path, default=Path("data/dataset"))
     parser.add_argument("--cutoff", required=True, help="first_seen_at on or after this date is the temporal test")
+    parser.add_argument("--db", type=Path, help="the database to read, a snapshot under data/snapshots for a pinned "
+                        "export, the pipeline's live database by default")
+    parser.add_argument("--record", type=Path, help="also write the manifest here, a tracked file results can name")
     args = parser.parse_args(argv)
     pipeline = args.pipeline.resolve()
-    manifest = export(
-        pipeline / "data" / "jobs.db", pipeline / "evals", args.out, current_fingerprints(pipeline), args.cutoff
-    )
-    print(json.dumps(manifest, indent=2))
+    database = args.db if args.db is not None else pipeline / "data" / "jobs.db"
+    manifest = export(database, pipeline / "evals", args.out, current_fingerprints(pipeline), args.cutoff)
+    manifest["code"] = code_state()
+    text = json.dumps(manifest, indent=2) + "\n"
+    (args.out / "manifest.json").write_text(text)
+    if args.record is not None:
+        args.record.parent.mkdir(parents=True, exist_ok=True)
+        args.record.write_text(text)
+    print(text, end="")
     return 0
 
 

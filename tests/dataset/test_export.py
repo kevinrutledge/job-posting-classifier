@@ -1,8 +1,9 @@
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
 
-from dataset.export import Row, assign_split, export, group_rows, read_rows, text_hash
+from dataset.export import Row, assign_split, export, group_rows, main, read_rows, text_hash
 
 FULL_TIME = "ft-current"
 INTERNSHIP = "in-current"
@@ -162,3 +163,33 @@ def test_the_manifest_counts_rows_per_lane(tmp_path):
 def test_a_description_hashes_the_same_with_different_spacing():
     assert text_hash("Python  and\nSQL") == text_hash(" Python and SQL ")
 
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_the_manifest_pins_the_database_and_every_split_file_by_hash(tmp_path):
+    """The pipeline's database changes with every read, so a result names the bytes it trained and scored on."""
+    rows = [{"url": "a", "description": LONG + "a"}, {"url": "b", "description": LONG + "b", "seen": "2026-11-01"}]
+    manifest, _ = run(tmp_path, rows)
+    assert manifest["database_sha256"] == sha256(tmp_path / "jobs.db")
+    assert manifest["files"] == {name: sha256(tmp_path / "out" / f"{name}.jsonl")
+                                 for name in ("train", "dev", "test", "temporal_test")}
+
+
+def test_main_exports_from_the_named_snapshot_and_records_the_manifest(tmp_path, monkeypatch):
+    snapshot = make_database(tmp_path / "snapshot.db", [{"url": "a", "description": LONG + "a"}])
+    pipeline = tmp_path / "pipeline"
+    pipeline.mkdir()
+    make_evals(pipeline / "evals", [])
+    monkeypatch.setattr("dataset.export.current_fingerprints", lambda path: (FULL_TIME, INTERNSHIP))
+    monkeypatch.setattr("dataset.export.code_state", lambda: {"commit": "abc123", "dirty": False})
+    record = tmp_path / "datasets" / "snapshot.json"
+    assert main(["--pipeline", str(pipeline), "--db", str(snapshot), "--out", str(tmp_path / "out"),
+                 "--cutoff", "2026-10-28", "--record", str(record)]) == 0
+    recorded = json.loads(record.read_text())
+    assert recorded["database_sha256"] == sha256(snapshot)
+    assert recorded["database"] == "snapshot.db"
+    assert recorded["code"] == {"commit": "abc123", "dirty": False}
+    assert recorded == json.loads((tmp_path / "out" / "manifest.json").read_text())
