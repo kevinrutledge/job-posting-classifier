@@ -38,10 +38,16 @@ BODY = ("About the role: you will design, build, and test services in Python and
         "Requirements: {requirement} Bachelor's degree in Computer Science or a related field. "
         "Nice to have: cloud experience, CI/CD, and code review.")
 NO_YEARS = "Strong programming fundamentals and a habit of writing tests."
-FLOOR = re.compile(r"(?<![\d$.])(\d{1,2})(\s*\+?\s*(?:years?|yrs?)\b)", flags=re.IGNORECASE)
+# a range states its floor at its lower end, so "5-12+ years" is a five-year floor
+FLOOR = re.compile(r"(?<![\d$.\-\u2013])(?P<low>\d{1,2})(?:(?P<to>\s*(?:-|\u2013|to)\s*)(?P<high>\d{1,2}))?"
+                   r"(?P<unit>\s*\+?\s*(?:years?|yrs?)\b)", flags=re.IGNORECASE)
 # a floor counts only near the word experience, so "founded 25 years ago" or "a 10 year history" is not one
 NEAR_AFTER = 80
 NEAR_BEFORE = 40
+# over 15, the counts beside experience in train are a company's age or a legal age, "for more than 25 years"
+MAX_FLOOR = 15
+# "a bachelor's degree or equivalent (minimum 12 years)" names the path without the degree, not the floor with it
+EQUIVALENT_BEFORE = 30
 
 
 def templates() -> list[dict]:
@@ -63,6 +69,10 @@ def templates() -> list[dict]:
 def floor_matches(text: str) -> list[re.Match[str]]:
     matches = []
     for match in FLOOR.finditer(text):
+        if int(match.group("low")) > MAX_FLOOR:
+            continue
+        if "equivalent" in text[max(0, match.start() - EQUIVALENT_BEFORE):match.start()].lower():
+            continue
         after = text[match.end():match.end() + NEAR_AFTER].lower()
         before = text[max(0, match.start() - NEAR_BEFORE):match.start()].lower()
         if "experien" in after or "experien" in before:
@@ -72,7 +82,7 @@ def floor_matches(text: str) -> list[re.Match[str]]:
 
 def stated_floors(text: str) -> list[int]:
     """Return each years count the text states near the word experience."""
-    return [int(match.group(1)) for match in floor_matches(text)]
+    return [int(match.group("low")) for match in floor_matches(text)]
 
 
 def raise_floors(text: str, by: int) -> str:
@@ -81,7 +91,10 @@ def raise_floors(text: str, by: int) -> str:
     last = 0
     for match in floor_matches(text):
         pieces.append(text[last:match.start()])
-        pieces.append(f"{int(match.group(1)) + by}{match.group(2)}")
+        raised = str(int(match.group("low")) + by)
+        if match.group("high") is not None:
+            raised += f"{match.group('to')}{int(match.group('high')) + by}"
+        pieces.append(raised + match.group("unit"))
         last = match.end()
     pieces.append(text[last:])
     return "".join(pieces)

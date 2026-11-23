@@ -28,3 +28,23 @@ class TestFloors:
 
     def test_an_experience_phrase_before_the_number_counts(self):
         assert stated_floors("Experience: minimum 4 years building APIs.") == [4]
+
+    def test_a_range_states_its_lower_end_as_the_floor(self):
+        """A range's floor is its lower end, so 5-12+ years is a five-year floor, not twelve."""
+        assert stated_floors("Production ML at Scale: 5-12+ years of experience delivering ML.") == [5]
+        assert stated_floors("3 to 5 years of experience with SQL.") == [3]
+        assert stated_floors("2\u20134 yrs of experience.") == [2]
+
+    def test_raising_a_range_raises_both_ends(self):
+        assert raise_floors("3-5 years of experience in Go.", 5) == "8-10 years of experience in Go."
+
+    def test_a_count_over_fifteen_years_is_not_a_floor(self):
+        """Over 15 the counts in train are a company's age or a legal age, not a requirement."""
+        assert stated_floors("For more than 25 years of experience serving clients, we have grown.") == []
+        assert stated_floors("Are 18 years of age or older. Experience with Python.") == []
+        assert stated_floors("12+ years of experience in programming.") == [12]
+
+    def test_the_years_a_degree_is_equivalent_to_are_not_the_floor(self):
+        """The years named as a degree's equivalent are the path without the degree, not the floor with it."""
+        text = "Bachelor's degree or equivalent (minimum 12 years) work experience. 3+ years of experience with React."
+        assert stated_floors(text) == [3]
