@@ -3,7 +3,8 @@ import math
 import numpy as np
 import pytest
 
-from encoder.cascade import calibration_error, cascade_thresholds, fit_temperature, read_haiku_verdicts, run_cascade
+from encoder.cascade import cascade_thresholds, fit_temperature, read_haiku_verdicts, run_cascade
+from evaluate.metrics import calibration_error
 
 
 def test_the_temperature_softens_an_overconfident_margin():
@@ -14,11 +15,11 @@ def test_the_temperature_softens_an_overconfident_margin():
 
 
 def test_a_calibrated_set_has_no_calibration_error():
-    assert calibration_error([0.0, 0.0, 1.0, 1.0], [False, False, True, True]) == 0.0
+    assert calibration_error([0.0, 0.0, 1.0, 1.0], [False, False, True, True], 15) == 0.0
 
 
 def test_the_calibration_error_weighs_each_bin_by_its_rows():
-    assert calibration_error([0.9, 0.9], [True, False]) == pytest.approx(0.4)
+    assert calibration_error([0.9, 0.9], [True, False], 15) == pytest.approx(0.4)
 
 
 def test_the_bands_are_the_widest_within_the_target():

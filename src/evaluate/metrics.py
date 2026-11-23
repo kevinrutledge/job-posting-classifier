@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 from sklearn.metrics import average_precision_score, roc_auc_score
 
-__all__ = ["BinaryMetrics", "binary_metrics", "RankingMetrics", "ranking_metrics", "best_threshold"]
+__all__ = ["BinaryMetrics", "binary_metrics", "RankingMetrics", "ranking_metrics", "best_threshold", "calibration_error"]
 
 
 @dataclass(frozen=True)
@@ -80,3 +80,19 @@ def best_threshold(labels: list[bool], scores: np.ndarray) -> float:
         if f1 > best_f1:
             best, best_f1 = float(threshold), f1
     return best
+
+
+def calibration_error(probs: Sequence[float], labels: Sequence[bool], bins: int) -> float:
+    """Return the expected calibration error over equal-width bins of the in-reach probability."""
+    p = np.asarray(probs, dtype=float)
+    y = np.asarray(labels, dtype=float)
+    edges = np.linspace(0, 1, bins + 1)
+    total = 0.0
+    for i in range(bins):
+        if i == bins - 1:
+            in_bin = (p >= edges[i]) & (p <= edges[i + 1])
+        else:
+            in_bin = (p >= edges[i]) & (p < edges[i + 1])
+        if in_bin.any():
+            total += in_bin.sum() * abs(p[in_bin].mean() - y[in_bin].mean())
+    return total / len(p)

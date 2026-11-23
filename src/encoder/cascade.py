@@ -27,11 +27,11 @@ from scipy.optimize import minimize_scalar
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from encoder.train import EVAL_BATCH, SEED, batches, encode
-from evaluate.metrics import binary_metrics
+from evaluate.metrics import binary_metrics, calibration_error
 from evaluate.report import HAND_SETS, Row, hand_rows, split_rows
 
 __all__ = [
-    "main", "fit_temperature", "calibration_error", "cascade_thresholds", "CascadeResult", "run_cascade",
+    "main", "fit_temperature", "cascade_thresholds", "CascadeResult", "run_cascade",
     "read_haiku_verdicts", "TARGETS",
 ]
 
@@ -55,22 +55,6 @@ def fit_temperature(margins: Sequence[float], labels: Sequence[bool]) -> float:
         return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
 
     return float(minimize_scalar(nll, bounds=(0.05, 50.0), method="bounded").x)
-
-
-def calibration_error(probs: Sequence[float], labels: Sequence[bool], bins: int = BINS) -> float:
-    """Return the expected calibration error over equal-width bins of the in-reach probability."""
-    p = np.asarray(probs, dtype=float)
-    y = np.asarray(labels, dtype=float)
-    edges = np.linspace(0, 1, bins + 1)
-    total = 0.0
-    for i in range(bins):
-        if i == bins - 1:
-            in_bin = (p >= edges[i]) & (p <= edges[i + 1])
-        else:
-            in_bin = (p >= edges[i]) & (p < edges[i + 1])
-        if in_bin.any():
-            total += in_bin.sum() * abs(p[in_bin].mean() - y[in_bin].mean())
-    return total / len(p)
 
 
 def cascade_thresholds(probs: Sequence[float], labels: Sequence[bool], target: float) -> tuple[float, float]:
@@ -206,8 +190,8 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("test", "temporal_test"):
         margins = [r["margin"] for r in scored[name]]
         labels = [r["label"] for r in scored[name]]
-        calibration[name] = {"before": calibration_error(probabilities(margins, 1.0), labels),
-                             "after": calibration_error(probabilities(margins, temperature), labels)}
+        calibration[name] = {"before": calibration_error(probabilities(margins, 1.0), labels, BINS),
+                             "after": calibration_error(probabilities(margins, temperature), labels, BINS)}
 
     hand_haiku = {}
     for name, lane in HAND_SETS:

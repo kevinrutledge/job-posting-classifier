@@ -65,7 +65,7 @@ files = ["src"]
 
 [[tool.mypy.overrides]]
 # libraries that ship no type information
-module = ["sklearn.*", "scipy.*", "keras.*", "tensorflow.*", "onnxruntime.*", "ranx.*", "mlx.*", "mlx_lm.*"]
+module = ["sklearn.*", "scipy.*", "keras.*", "tensorflow.*", "onnxruntime.*", "ranx.*", "mlx.*", "mlx_lm.*", "joblib.*"]
 ignore_missing_imports = true
 
 # torch on Linux from PyTorch's CPU index, since the PyPI wheel pulls the CUDA libraries a CPU runner cannot use
