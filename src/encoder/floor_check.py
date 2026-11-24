@@ -1,7 +1,8 @@
 """Test whether the served encoder reads a posting's years floor the way the labeling policy does, two CheckList tests.
 
-The pipeline's classify prompt puts a role whose stated floor is five years or fewer in range, and a role stating no
-years, so the encoder, distilled from those labels, should read the floor. A minimum functionality test scores
+The pipeline's labels put a full-time role in range when its stated floor is at most the entry floor, two years, the
+pipeline's ENTRY_FLOOR, or when it states no years, so the encoder, distilled from those labels, should read the floor.
+A bundle trained on labels from before the entry floor came in learned five years and fails here. A minimum functionality test scores
 templated postings at each floor from 0 to 10 and with none, three titles and three phrasings each, against the label
 the policy gives them. A directional expectation test takes the full-time temporal test postings that state a floor
 beside the word experience, raises every such floor by five, and counts the postings whose margin rose and whose
@@ -26,7 +27,8 @@ from serve.model import Classifier, decide
 __all__ = ["main", "templates", "stated_floors", "raise_floors", "EXPECTED_IN_REACH_UP_TO"]
 
 LANE = "full_time"
-EXPECTED_IN_REACH_UP_TO = 5
+# the pipeline's ENTRY_FLOOR in enrichment/classify.py, the floor its stored labels were derived under
+EXPECTED_IN_REACH_UP_TO = 2
 RAISE_BY = 5
 TITLES = ("Software Engineer", "Data Engineer", "Backend Engineer")
 PHRASINGS = (
