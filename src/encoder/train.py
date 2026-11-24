@@ -83,12 +83,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=Path("data/results/encoder.json"))
     parser.add_argument("--log", type=Path, default=Path("data/results/encoder_steps.jsonl"))
     parser.add_argument("--max-steps", type=int, default=None, help="stop after this many batches, for a timing run")
+    parser.add_argument("--seed", type=int, default=SEED, help="the seed of the head's initialization and the shuffle")
     args = parser.parse_args(argv)
 
-    random.seed(SEED)
-    np.random.seed(SEED)
-    torch.manual_seed(SEED)
-    rng = random.Random(SEED)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
     device = torch.device("mps")
 
     train = split_rows(args.dataset, "train")
@@ -173,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest = json.loads((args.dataset / "manifest.json").read_text())
     run = {
         "model": MODEL,
-        "seed": SEED,
+        "seed": args.seed,
         "fingerprints": manifest["fingerprints"],
         "cutoff": manifest["cutoff"],
         "epochs_run": epochs_run,
