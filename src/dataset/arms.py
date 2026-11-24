@@ -170,7 +170,7 @@ def build_arm_b(arm_a: Path, database: Path, out: Path) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--arm", required=True, choices=ARMS, help="a on Haiku's labels, b on the owner's corrections")
-    parser.add_argument("--dataset", type=Path, default=Path("data/datasets/jobs-2026-11-22"),
+    parser.add_argument("--dataset", type=Path, default=Path("data/datasets/jobs-2026-11-24"),
                         help="with a, the pinned dataset the queued postings are added to")
     parser.add_argument("--arm-a", type=Path, default=Path("data/datasets/arm-a"),
                         help="with b, arm a's directory, whose rows b relabels")
