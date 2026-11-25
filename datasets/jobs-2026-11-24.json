@@ -1,8 +1,8 @@
 {
   "database": "jobs-2026-11-24.db",
-  "database_sha256": "dedf8668b2c9c083dcf788e5e4d1dc717fec4820ef0be46d67300d9b19031560",
+  "database_sha256": "1088ed96b4ec27a66de8e64204323066f03ab37986fc047c1e6d91b3dc73eb46",
   "fingerprints": {
-    "full_time": "a40c7b3bb45f8451",
+    "full_time": "0609948459c404be",
     "internship": "b824f1f30ec39937"
   },
   "cutoff": "2026-11-03",
@@ -12,19 +12,19 @@
   "splits": {
     "train": {
       "rows": 8433,
-      "positive": 1909
+      "positive": 1640
     },
     "dev": {
       "rows": 491,
-      "positive": 116
+      "positive": 101
     },
     "test": {
       "rows": 901,
-      "positive": 221
+      "positive": 192
     },
     "temporal_test": {
       "rows": 5613,
-      "positive": 1273
+      "positive": 1025
     }
   },
   "lanes": {
@@ -46,13 +46,13 @@
     }
   },
   "files": {
-    "train": "29b93bd046d4c478413f0db4e3069c7f9f94655b95260d9510671f5bb926dfb7",
-    "dev": "d91faacecc115170fc7b7794448fe3b3459a10ec684e33beefdbfac729291c8a",
-    "test": "8a925c50e0eb221185d0bc263cb56521d7965337c18693ec6893f19514c66d43",
-    "temporal_test": "b479530b1ba9a301810ec99a102cc2fe3d672c76c9d4175c14d2b200b14f6eb4"
+    "train": "2e729580daf6fca13ac388940dd83024acde33106a090f19cf36d058306aeded",
+    "dev": "ca4464859991ed491d79b9f2d87427cfcd3e9a707dd4a3cfdc6bef9158e73b84",
+    "test": "6ab2fe7a695341b9c40b4a109e7c139b8e8902de2051e9ab179a4538ea69f860",
+    "temporal_test": "731cef79933ab9f2c36b980e512f93d73e6bcbceecafdc9c7106d46346c30d64"
   },
   "code": {
-    "commit": "03410a176d8b04e8082425c7091b301cb82d732c",
+    "commit": "a22a4b583ee7de9bb430d403c9fcd06656ddfb02",
     "dirty": false
   }
 }
