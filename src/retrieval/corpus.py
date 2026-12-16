@@ -1,9 +1,8 @@
-"""Read the retrieval corpus the pipeline commits in evals/search_corpus.jsonl, with each posting's text.
+"""Load and hash the retrieval evaluation corpus from committed evals and a read-only SQLite snapshot.
 
-The file lists urls and their kind. A labeled posting's text comes from evals/same_posting_postings.jsonl, the text it
-was labeled on, and every other posting's from the pipeline's database, opened read only. A url the database no
-longer has stops the read, since scoring a smaller corpus would change every result. The digest covers each url, kind,
-title, and description in file order, so a report names the exact corpus it ranked.
+Labeled rows read their frozen text from ``same_posting_postings.jsonl`` while
+distractor rows load from the SQLite snapshot, failing fast if any corpus URL
+is missing. Ranking and metric computation live in sibling retrieval modules.
 """
 
 from __future__ import annotations
@@ -11,35 +10,47 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 from evaluate.report import read_jsonl
 
-__all__ = ["read_corpus", "digest"]
+__all__ = ["digest", "read_corpus"]
+
+# 16 hex characters (64 bits) match the bundle model_id convention for corpus provenance checks.
+DIGEST_HEX_LENGTH = 16
 
 
-def read_corpus(evals: Path, database: Path) -> list[dict]:
-    """Return each corpus posting with its kind, its title and description, and the labeled posting it was drawn for."""
-    labeled = {row["job_url"]: row for row in read_jsonl(evals / "same_posting_postings.jsonl")}
-    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-    rows = []
-    for entry in read_jsonl(evals / "search_corpus.jsonl"):
-        url = entry["job_url"]
-        if entry["kind"] == "labeled":
-            title, description = labeled[url]["title"], labeled[url]["description"]
-        else:
-            found = connection.execute("select title, description from jobs where job_url = ?", (url,)).fetchone()
-            if found is None:
-                connection.close()
-                raise LookupError(f"{url} is in the corpus and not in {database}")
-            title, description = found
-        rows.append({**entry, "title": title or "", "description": description or ""})
-    connection.close()
+def read_corpus(evals: Path, database: Path) -> list[dict[str, Any]]:
+    """Return every corpus posting with its kind, title, and description, raising ``LookupError`` on missing URLs."""
+    labeled_by_url = {row["job_url"]: row for row in read_jsonl(evals / "same_posting_postings.jsonl")}
+    rows: list[dict[str, Any]] = []
+
+    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as connection:
+        for entry in read_jsonl(evals / "search_corpus.jsonl"):
+            url = entry["job_url"]
+            if entry["kind"] == "labeled":
+                title = labeled_by_url[url]["title"]
+                description = labeled_by_url[url]["description"]
+            else:
+                found = connection.execute(
+                    "select title, description from jobs where job_url = ?",
+                    (url,),
+                ).fetchone()
+                if found is None:
+                    raise LookupError(f"{url} is in the corpus and not in {database}")
+                title, description = found
+            rows.append({**entry, "title": title or "", "description": description or ""})
+
     return rows
 
 
-def digest(rows: list[dict]) -> str:
+def digest(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Return a 16-hex-character SHA-256 prefix over ``(job_url, kind, title, description)`` in order."""
     content = hashlib.sha256()
     for row in rows:
-        content.update(json.dumps([row["job_url"], row["kind"], row["title"], row["description"]]).encode())
-    return content.hexdigest()[:16]
+        payload = json.dumps([row["job_url"], row["kind"], row["title"], row["description"]])
+        content.update(payload.encode())
+    return content.hexdigest()[:DIGEST_HEX_LENGTH]

@@ -1,12 +1,15 @@
-"""The text the embedder and the reranker read, and the tokenizer that serves them, with no torch import.
+"""Format job postings and configure the fast tokenizer for retrieval models.
 
-A posting is its title and the first 6,000 characters of its description, the budget the encoder reads, about 1,500
-tokens. Each model truncates at its own length, so bge-small-en-v1.5 reads the first 512 tokens of it.
+Kept free of PyTorch and transformers imports so ONNX export parity checks,
+offline retrieval evaluations, and the serving image share one text format and
+truncation policy.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from tokenizers import Tokenizer
 
@@ -15,15 +18,13 @@ from encoder.text import MAX_DESCRIPTION
 __all__ = ["posting_text", "serving_tokenizer"]
 
 
-def posting_text(posting: dict) -> str:
+def posting_text(posting: Mapping[str, Any]) -> str:
+    """Return a posting's title and description truncated to ``MAX_DESCRIPTION`` characters."""
     return f"{posting['title']}\n{posting['description'][:MAX_DESCRIPTION]}"
 
 
 def serving_tokenizer(path: Path, max_length: int, pad_token: str) -> Tokenizer:
-    """Load tokenizer.json, truncating at the model's length, a pair from its longer side.
-
-    A batch pads to its longest row.
-    """
+    """Load ``tokenizer.json`` with ``longest_first`` truncation at ``max_length`` and batch padding."""
     tokenizer = Tokenizer.from_file(str(path))
     tokenizer.enable_truncation(max_length=max_length, strategy="longest_first")
     tokenizer.enable_padding(pad_id=tokenizer.token_to_id(pad_token), pad_token=pad_token)

@@ -1,11 +1,9 @@
-"""Put intervals and paired tests on the encoder's full-time numbers, from the cached scores, with no model run.
+"""Compute group-bootstrapped intervals and paired tests for full-time encoder evaluations from cached scores.
 
-The encoder's F1 on the temporal test, the title rule's, and the Keras baseline's each get a bootstrap interval over
-duplicate groups, with the paired differences on the same draws. The temporal rows split by whether their employer
-posted in training, the slice a reader asks about for a model that might lean on the company. The 0.470 threshold is
-refit on bootstrap draws of dev, as train.py fits it, to show how far it moves and what the temporal F1 does at each
-refit. On the 117 labeled full-time postings the encoder, Haiku's verdicts from the pipeline's eval, and the title rule
-are compared on the same rows, overall and on the titles that name no level.
+Reads cached encoder margins, Keras scores, and Haiku eval verdicts to report
+temporal-test F1 intervals, seen-vs-unseen employer slices, dev threshold
+stability, test-to-temporal PR-AUC drops, and hand-labeled comparisons. Leaves
+out model inference.
 """
 
 from __future__ import annotations
@@ -13,8 +11,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from sklearn.metrics import average_precision_score
@@ -26,194 +26,372 @@ from evaluate.intervals import RESAMPLES, SEED, group_bootstrap, mcnemar, paired
 from evaluate.metrics import best_threshold, binary_metrics
 from evaluate.report import hand_rows, read_jsonl
 
-__all__ = ["main", "f1_of", "company"]
+__all__ = ["company", "f1_of", "main"]
 
 LANE = "full_time"
+INTERVAL_PERCENTILES = (2.5, 97.5)
+CUT_PERCENTILES = (2.5, 25, 50, 75, 97.5)
+CUT_PERCENTILE_KEYS = ("2.5", "25", "50", "75", "97.5")
+F1_PERCENTILES = (2.5, 50, 97.5)
+F1_PERCENTILE_KEYS = ("2.5", "50", "97.5")
+# Grid spanning the operating range around the dev-fitted 0.470 decision threshold.
+THRESHOLD_GRID = (0.2, 0.3, 0.4, 0.47, 0.5, 0.6, 0.7, 0.8)
 
 
 def company(name: str | None) -> str:
+    """Normalize an employer name for case- and whitespace-insensitive matching."""
     return (name or "").strip().lower()
 
 
+def sigmoid(margins: np.ndarray) -> np.ndarray:
+    """Convert raw logit margins to probabilities via the logistic function."""
+    return 1.0 / (1.0 + np.exp(-margins))
+
+
 def f1_of(labels: np.ndarray, predictions: np.ndarray) -> float:
+    """Return binary F1 for boolean arrays, or ``0.0`` when there are no true positives."""
     true_positives = float(np.sum(labels & predictions))
     if true_positives == 0:
         return 0.0
-    return 2 * true_positives / (float(np.sum(labels)) + float(np.sum(predictions)))
+    return 2.0 * true_positives / (float(np.sum(labels)) + float(np.sum(predictions)))
 
 
-def f1_interval(labels: np.ndarray, predictions: np.ndarray, groups: Sequence[int]) -> dict:
-    return group_bootstrap(groups, lambda rows: f1_of(labels[rows], predictions[rows]))
+def f1_interval(labels: np.ndarray, predictions: np.ndarray, groups: Sequence[int]) -> dict[str, float]:
+    """Return the group-bootstrapped 95% F1 interval for ``predictions``."""
+    return group_bootstrap(groups, lambda indices: f1_of(labels[indices], predictions[indices]))
 
 
-def difference_interval(labels: np.ndarray, first: np.ndarray, second: np.ndarray, groups: Sequence[int]) -> dict:
-    return group_bootstrap(groups, lambda rows: f1_of(labels[rows], first[rows]) - f1_of(labels[rows], second[rows]))
+def difference_interval(
+    labels: np.ndarray,
+    first: np.ndarray,
+    second: np.ndarray,
+    groups: Sequence[int],
+) -> dict[str, float]:
+    """Return the group-bootstrapped 95% interval for ``F1(first) - F1(second)``."""
+    return group_bootstrap(
+        groups,
+        lambda indices: f1_of(labels[indices], first[indices]) - f1_of(labels[indices], second[indices]),
+    )
 
 
-def slice_difference(labels: np.ndarray, predictions: np.ndarray, inside: np.ndarray,
-                     groups: Sequence[int]) -> Callable[[np.ndarray], float]:
-    def statistic(rows: np.ndarray) -> float:
-        a = rows[inside[rows]]
-        b = rows[~inside[rows]]
-        return f1_of(labels[a], predictions[a]) - f1_of(labels[b], predictions[b])
+def slice_difference(
+    labels: np.ndarray,
+    predictions: np.ndarray,
+    in_slice_mask: np.ndarray,
+) -> Callable[[np.ndarray], float]:
+    """Build a bootstrap statistic computing ``F1(in_slice) - F1(out_of_slice)``."""
+
+    def statistic(indices: np.ndarray) -> float:
+        in_slice = indices[in_slice_mask[indices]]
+        out_of_slice = indices[~in_slice_mask[indices]]
+        return f1_of(labels[in_slice], predictions[in_slice]) - f1_of(labels[out_of_slice], predictions[out_of_slice])
+
     return statistic
 
 
-def threshold_stability(dev: list[dict], dev_groups: Sequence[int], temporal_labels: np.ndarray,
-                        temporal_probs: np.ndarray) -> dict:
-    """Refit the F1-best dev threshold on resampled dev groups and score the temporal test at each refit."""
-    labels = np.array([row["label"] for row in dev])
-    probs = 1 / (1 + np.exp(-np.array([row["margin"] for row in dev])))
-    members: dict[int, list[int]] = {}
-    for index, group in enumerate(dev_groups):
-        members.setdefault(group, []).append(index)
-    keys = sorted(members)
-    draws = np.random.default_rng(SEED).integers(0, len(keys), size=(RESAMPLES, len(keys)))
-    cuts = []
-    temporal_f1 = []
+def group_member_arrays(groups: Sequence[int]) -> list[np.ndarray]:
+    """Group row indices by sorted duplicate-group id."""
+    members_by_group: dict[int, list[int]] = defaultdict(list)
+    for row_index, group_id in enumerate(groups):
+        members_by_group[group_id].append(row_index)
+    return [np.array(members_by_group[group_id]) for group_id in sorted(members_by_group)]
+
+
+def threshold_stability(
+    dev: list[dict[str, Any]],
+    dev_groups: Sequence[int],
+    temporal_labels: np.ndarray,
+    temporal_probabilities: np.ndarray,
+) -> dict[str, Any]:
+    """Refit the dev F1 threshold on resampled dev groups and evaluate ``temporal_probabilities`` at each refit."""
+    dev_labels = np.array([row["label"] for row in dev])
+    dev_probabilities = sigmoid(np.array([row["margin"] for row in dev]))
+    group_arrays = group_member_arrays(dev_groups)
+    group_count = len(group_arrays)
+    rng = np.random.default_rng(SEED)
+    draws = rng.integers(0, group_count, size=(RESAMPLES, group_count))
+
+    thresholds: list[float] = []
+    temporal_f1_values: list[float] = []
     for draw in draws:
-        rows = np.concatenate([members[keys[i]] for i in draw])
-        cut = best_threshold(labels[rows].tolist(), probs[rows])
-        cuts.append(cut)
-        temporal_f1.append(f1_of(temporal_labels, temporal_probs >= cut))
-    fitted = best_threshold(labels.tolist(), probs)
-    low_cut, high_cut = np.percentile(cuts, [2.5, 97.5])
-    between = (temporal_probs >= low_cut) & (temporal_probs < high_cut)
-    curve = {}
-    for cut in (0.2, 0.3, 0.4, 0.47, 0.5, 0.6, 0.7, 0.8):
-        curve[str(cut)] = {"dev_f1": f1_of(labels, probs >= cut), "temporal_f1": f1_of(temporal_labels,
-                                                                                        temporal_probs >= cut)}
+        selected_groups = [group_arrays[group_position] for group_position in draw]
+        sampled_indices = np.concatenate(selected_groups)
+        candidate_threshold = best_threshold(dev_labels[sampled_indices].tolist(), dev_probabilities[sampled_indices])
+        thresholds.append(candidate_threshold)
+        temporal_f1_values.append(f1_of(temporal_labels, temporal_probabilities >= candidate_threshold))
+
+    fitted_threshold = best_threshold(dev_labels.tolist(), dev_probabilities)
+    low_threshold, high_threshold = np.percentile(thresholds, INTERVAL_PERCENTILES)
+    between_thresholds = (temporal_probabilities >= low_threshold) & (temporal_probabilities < high_threshold)
+
+    curve: dict[str, dict[str, float]] = {}
+    for candidate_threshold in THRESHOLD_GRID:
+        curve[str(candidate_threshold)] = {
+            "dev_f1": f1_of(dev_labels, dev_probabilities >= candidate_threshold),
+            "temporal_f1": f1_of(temporal_labels, temporal_probabilities >= candidate_threshold),
+        }
+
+    cut_percentiles = dict(zip(CUT_PERCENTILE_KEYS, np.percentile(thresholds, CUT_PERCENTILES).tolist(), strict=True))
+    temporal_f1_percentiles = dict(
+        zip(F1_PERCENTILE_KEYS, np.percentile(temporal_f1_values, F1_PERCENTILES).tolist(), strict=True)
+    )
     return {
-        "fitted": fitted,
-        "cut_percentiles": dict(zip(("2.5", "25", "50", "75", "97.5"),
-                                    np.percentile(cuts, [2.5, 25, 50, 75, 97.5]).tolist(), strict=True)),
-        "temporal_f1_percentiles": dict(zip(("2.5", "50", "97.5"),
-                                            np.percentile(temporal_f1, [2.5, 50, 97.5]).tolist(), strict=True)),
+        "fitted": fitted_threshold,
+        "cut_percentiles": cut_percentiles,
+        "temporal_f1_percentiles": temporal_f1_percentiles,
         "f1_at_cut": curve,
-        "temporal_rows_between_cuts": int(between.sum()),
-        "temporal_rows": len(temporal_probs),
+        "temporal_rows_between_cuts": int(between_thresholds.sum()),
+        "temporal_rows": len(temporal_probabilities),
     }
 
 
-def pr_auc_drop(test: tuple[np.ndarray, np.ndarray, list[int]], temporal: tuple[np.ndarray, np.ndarray, list[int]]
-                ) -> dict:
-    """Return each split's PR-AUC and the drop's interval from independent group draws of the two splits."""
+def pr_auc_drop(
+    test: tuple[np.ndarray, np.ndarray, list[int]],
+    temporal: tuple[np.ndarray, np.ndarray, list[int]],
+) -> dict[str, float]:
+    """Return test and temporal PR-AUC plus the 95% bootstrap interval for ``test - temporal``."""
     rng = np.random.default_rng(SEED)
-    sides = []
+    sides: list[tuple[float, np.ndarray]] = []
+
     for labels, scores, groups in (test, temporal):
-        members: dict[int, list[int]] = {}
-        for index, group in enumerate(groups):
-            members.setdefault(group, []).append(index)
-        keys = sorted(members)
-        values = []
+        group_arrays = group_member_arrays(groups)
+        group_count = len(group_arrays)
+        resampled_scores: list[float] = []
         for _ in range(RESAMPLES):
-            rows = np.concatenate([members[keys[i]] for i in rng.integers(0, len(keys), len(keys))])
-            values.append(float(average_precision_score(labels[rows], scores[rows])))
-        sides.append((float(average_precision_score(labels, scores)), np.array(values)))
-    drops = sides[0][1] - sides[1][1]
-    low, high = np.percentile(drops, [2.5, 97.5])
-    return {"test": sides[0][0], "temporal_test": sides[1][0], "drop": sides[0][0] - sides[1][0],
-            "low": float(low), "high": float(high)}
+            draw = rng.integers(0, group_count, group_count)
+            selected_groups = [group_arrays[group_position] for group_position in draw]
+            sampled_indices = np.concatenate(selected_groups)
+            resampled_scores.append(float(average_precision_score(labels[sampled_indices], scores[sampled_indices])))
+        point_estimate = float(average_precision_score(labels, scores))
+        sides.append((point_estimate, np.array(resampled_scores)))
+
+    test_point, test_draws = sides[0]
+    temporal_point, temporal_draws = sides[1]
+    drops = test_draws - temporal_draws
+    low, high = np.percentile(drops, INTERVAL_PERCENTILES)
+    return {
+        "test": test_point,
+        "temporal_test": temporal_point,
+        "drop": test_point - temporal_point,
+        "low": float(low),
+        "high": float(high),
+    }
+
+
+def build_temporal_section(
+    labels: np.ndarray,
+    groups: list[int],
+    encoder_predictions: np.ndarray,
+    rule_predictions: np.ndarray,
+    keras_predictions: np.ndarray,
+) -> dict[str, Any]:
+    """Build temporal full-time F1 intervals and pairwise F1 difference intervals."""
+    label_list = labels.tolist()
+    return {
+        "rows": len(labels),
+        "positives": int(labels.sum()),
+        "groups": len(set(groups)),
+        "encoder": {
+            **vars(binary_metrics(label_list, encoder_predictions.tolist())),
+            "f1_interval": f1_interval(labels, encoder_predictions, groups),
+        },
+        "title_rule": {
+            **vars(binary_metrics(label_list, rule_predictions.tolist())),
+            "f1_interval": f1_interval(labels, rule_predictions, groups),
+        },
+        "keras": {
+            **vars(binary_metrics(label_list, keras_predictions.tolist())),
+            "f1_interval": f1_interval(labels, keras_predictions, groups),
+        },
+        "encoder_minus_rule": difference_interval(labels, encoder_predictions, rule_predictions, groups),
+        "encoder_minus_keras": difference_interval(labels, encoder_predictions, keras_predictions, groups),
+        "rule_minus_keras": difference_interval(labels, rule_predictions, keras_predictions, groups),
+    }
+
+
+def build_employer_section(
+    dataset: Path,
+    temporal_records: dict[str, dict[str, Any]],
+    temporal_rows: list[dict[str, Any]],
+    temporal_labels: np.ndarray,
+    temporal_groups: list[int],
+    encoder_predictions: np.ndarray,
+    rule_predictions: np.ndarray,
+) -> dict[str, Any]:
+    """Compare F1 on employers seen in training versus employers unseen in training."""
+    train_companies = {company(record["company_name"]) for record in read_jsonl(dataset / "train.jsonl")}
+    seen_mask = np.array(
+        [company(temporal_records[row["job_url"]]["company_name"]) in train_companies for row in temporal_rows]
+    )
+    unseen_mask = ~seen_mask
+    unseen_minus_seen = group_bootstrap(
+        temporal_groups,
+        slice_difference(temporal_labels, encoder_predictions, unseen_mask),
+    )
+
+    return {
+        "seen_rows": int(seen_mask.sum()),
+        "unseen_rows": int(unseen_mask.sum()),
+        "seen_positives": int(temporal_labels[seen_mask].sum()),
+        "unseen_positives": int(temporal_labels[unseen_mask].sum()),
+        "seen_f1": f1_of(temporal_labels[seen_mask], encoder_predictions[seen_mask]),
+        "unseen_f1": f1_of(temporal_labels[unseen_mask], encoder_predictions[unseen_mask]),
+        "unseen_minus_seen": unseen_minus_seen,
+        "rule_seen_f1": f1_of(temporal_labels[seen_mask], rule_predictions[seen_mask]),
+        "rule_unseen_f1": f1_of(temporal_labels[unseen_mask], rule_predictions[unseen_mask]),
+    }
+
+
+def build_hand_section(
+    evals: Path,
+    results_dir: Path,
+    hand_margins: list[dict[str, Any]],
+    threshold: float,
+) -> dict[str, Any]:
+    """Compare encoder, Haiku verdicts, and title rule on the hand-labeled full-time set."""
+    hand = hand_rows(evals, "full_time.jsonl", LANE)
+    margin_by_url = {record["job_url"]: record["margin"] for record in hand_margins}
+    hand_labels = np.array([row["label"] for row in hand])
+    hand_margin_array = np.array([margin_by_url[row["job_url"]] for row in hand])
+    hand_encoder = sigmoid(hand_margin_array) >= threshold
+    haiku_verdicts_path = results_dir / "haiku_eval_full_time.txt"
+    haiku_predictions = np.array(read_haiku_verdicts(haiku_verdicts_path, hand))
+    hand_rule = np.array([predict(row["title"], LANE) for row in hand])
+
+    encoder_right = hand_encoder == hand_labels
+    haiku_right = haiku_predictions == hand_labels
+    rule_right = hand_rule == hand_labels
+    versus_haiku = mcnemar(encoder_right.tolist(), haiku_right.tolist())
+    paired_accuracy = paired_difference(
+        versus_haiku["first_only_right"],
+        versus_haiku["second_only_right"],
+        len(hand),
+    )
+
+    no_level_mask = np.array([not names_level(row["title"]) for row in hand])
+    hard_labels = hand_labels[no_level_mask]
+    hard_encoder = hand_encoder[no_level_mask]
+    hard_negatives = no_level_mask & ~hand_labels
+    positive_count = int(hand_labels.sum())
+    encoder_true_positives = int((hand_encoder & hand_labels).sum())
+    haiku_true_positives = int((haiku_predictions & hand_labels).sum())
+
+    return {
+        "rows": len(hand),
+        "positives": positive_count,
+        "right": {
+            "encoder": int(encoder_right.sum()),
+            "haiku": int(haiku_right.sum()),
+            "rule": int(rule_right.sum()),
+        },
+        "encoder_vs_haiku": {**versus_haiku, **paired_accuracy},
+        "encoder_vs_rule": mcnemar(encoder_right.tolist(), rule_right.tolist()),
+        "recall": {
+            "encoder": [
+                encoder_true_positives,
+                positive_count,
+                wilson_interval(encoder_true_positives, positive_count),
+            ],
+            "haiku": [
+                haiku_true_positives,
+                positive_count,
+                wilson_interval(haiku_true_positives, positive_count),
+            ],
+        },
+        "errors": {
+            "encoder": int((~encoder_right).sum()),
+            "haiku": int((~haiku_right).sum()),
+            "shared": int((~encoder_right & ~haiku_right).sum()),
+        },
+        "no_level": {
+            "rows": int(no_level_mask.sum()),
+            "positives": int(hard_labels.sum()),
+            "rule_precision": float(hard_labels.sum() / no_level_mask.sum()),
+            "encoder": vars(binary_metrics(hard_labels.tolist(), hard_encoder.tolist())),
+            "negatives": int(hard_negatives.sum()),
+            "negatives_passed": {
+                "rule": int(hand_rule[hard_negatives].sum()),
+                "encoder": int(hand_encoder[hard_negatives].sum()),
+                "haiku": int(haiku_predictions[hard_negatives].sum()),
+                "haiku_and_encoder": int((haiku_predictions & hand_encoder)[hard_negatives].sum()),
+            },
+        },
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    """CLI entrypoint for writing and printing full-time encoder interval analyses."""
+    summary = (__doc__ or "").splitlines()[0]
+    parser = argparse.ArgumentParser(description=summary)
     parser.add_argument("--dataset", type=Path, default=Path("data/dataset"))
     parser.add_argument("--evals", type=Path, default=Path("../job-search-automation/evals"))
     parser.add_argument("--results", type=Path, default=Path("data/results"))
     parser.add_argument("--out", type=Path, default=Path("data/results/encoder_intervals.json"))
     args = parser.parse_args(argv)
+
     margins = json.loads((args.results / "encoder_margins.json").read_text())
     threshold = json.loads((args.results / "encoder.json").read_text())["threshold"]
-    keras = json.loads((args.results / "keras_scores.json").read_text())
-    report: dict = {"threshold": threshold, "resamples": RESAMPLES, "seed": SEED}
+    keras_scores = json.loads((args.results / "keras_scores.json").read_text())
+    report: dict[str, Any] = {"threshold": threshold, "resamples": RESAMPLES, "seed": SEED}
 
-    records = {r["job_url"]: r for r in read_jsonl(args.dataset / "temporal_test.jsonl") if r["lane"] == LANE}
-    rows = [r for r in margins["temporal_test"] if r["lane"] == LANE]
-    groups = [records[r["job_url"]]["group"] for r in rows]
-    labels = np.array([r["label"] for r in rows])
-    probs = 1 / (1 + np.exp(-np.array([r["margin"] for r in rows])))
-    encoder = probs >= threshold
-    rule = np.array([predict(records[r["job_url"]]["title"], LANE) for r in rows])
-    keras_score = {r["job_url"]: r["score"] for r in keras["temporal_test"]}
-    tfidf = np.array([keras_score[r["job_url"]] >= keras["threshold"] for r in rows])
-    report["temporal_full_time"] = {
-        "rows": len(rows), "positives": int(labels.sum()), "groups": len(set(groups)),
-        "encoder": {**vars(binary_metrics(labels.tolist(), encoder.tolist())),
-                    "f1_interval": f1_interval(labels, encoder, groups)},
-        "title_rule": {**vars(binary_metrics(labels.tolist(), rule.tolist())),
-                       "f1_interval": f1_interval(labels, rule, groups)},
-        "keras": {**vars(binary_metrics(labels.tolist(), tfidf.tolist())),
-                  "f1_interval": f1_interval(labels, tfidf, groups)},
-        "encoder_minus_rule": difference_interval(labels, encoder, rule, groups),
-        "encoder_minus_keras": difference_interval(labels, encoder, tfidf, groups),
-        "rule_minus_keras": difference_interval(labels, rule, tfidf, groups),
+    temporal_records = {
+        record["job_url"]: record
+        for record in read_jsonl(args.dataset / "temporal_test.jsonl")
+        if record["lane"] == LANE
     }
+    temporal_rows = [record for record in margins["temporal_test"] if record["lane"] == LANE]
+    temporal_groups = [temporal_records[row["job_url"]]["group"] for row in temporal_rows]
+    temporal_labels = np.array([row["label"] for row in temporal_rows])
+    temporal_margins = np.array([row["margin"] for row in temporal_rows])
+    temporal_probabilities = sigmoid(temporal_margins)
 
-    train_companies = {company(r["company_name"]) for r in read_jsonl(args.dataset / "train.jsonl")}
-    seen = np.array([company(records[r["job_url"]]["company_name"]) in train_companies for r in rows])
-    unseen = ~seen
-    report["employer_slices"] = {
-        "seen_rows": int(seen.sum()), "unseen_rows": int(unseen.sum()),
-        "seen_positives": int(labels[seen].sum()), "unseen_positives": int(labels[unseen].sum()),
-        "seen_f1": f1_of(labels[seen], encoder[seen]), "unseen_f1": f1_of(labels[unseen], encoder[unseen]),
-        "unseen_minus_seen": group_bootstrap(groups, slice_difference(labels, encoder, unseen, groups)),
-        "rule_seen_f1": f1_of(labels[seen], rule[seen]), "rule_unseen_f1": f1_of(labels[unseen], rule[unseen]),
-    }
+    encoder_predictions = temporal_probabilities >= threshold
+    rule_predictions = np.array([predict(temporal_records[row["job_url"]]["title"], LANE) for row in temporal_rows])
+    keras_temporal_by_url = {record["job_url"]: record["score"] for record in keras_scores["temporal_test"]}
+    keras_temporal_scores = np.array([keras_temporal_by_url[row["job_url"]] for row in temporal_rows])
+    keras_predictions = keras_temporal_scores >= keras_scores["threshold"]
 
-    dev_records = {r["job_url"]: r for r in read_jsonl(args.dataset / "dev.jsonl")}
-    dev = margins["dev"]
-    report["threshold_stability"] = threshold_stability(dev, [dev_records[r["job_url"]]["group"] for r in dev],
-                                                        labels, probs)
+    report["temporal_full_time"] = build_temporal_section(
+        temporal_labels,
+        temporal_groups,
+        encoder_predictions,
+        rule_predictions,
+        keras_predictions,
+    )
+    report["employer_slices"] = build_employer_section(
+        args.dataset,
+        temporal_records,
+        temporal_rows,
+        temporal_labels,
+        temporal_groups,
+        encoder_predictions,
+        rule_predictions,
+    )
 
-    test_records = {r["job_url"]: r for r in read_jsonl(args.dataset / "test.jsonl")}
-    test_rows = [r for r in margins["test"] if r["lane"] == LANE]
-    test_side = (np.array([r["label"] for r in test_rows]), np.array([r["margin"] for r in test_rows]),
-                 [test_records[r["job_url"]]["group"] for r in test_rows])
-    temporal_side = (labels, np.array([r["margin"] for r in rows]), groups)
-    keras_test = {r["job_url"]: r["score"] for r in keras["test"]}
+    dev_records = {record["job_url"]: record for record in read_jsonl(args.dataset / "dev.jsonl")}
+    dev_rows = margins["dev"]
+    dev_groups = [dev_records[row["job_url"]]["group"] for row in dev_rows]
+    report["threshold_stability"] = threshold_stability(dev_rows, dev_groups, temporal_labels, temporal_probabilities)
+
+    test_records = {record["job_url"]: record for record in read_jsonl(args.dataset / "test.jsonl")}
+    test_rows = [record for record in margins["test"] if record["lane"] == LANE]
+    test_labels = np.array([row["label"] for row in test_rows])
+    test_groups = [test_records[row["job_url"]]["group"] for row in test_rows]
+    test_margins = np.array([row["margin"] for row in test_rows])
+
+    keras_test_by_url = {record["job_url"]: record["score"] for record in keras_scores["test"]}
+    keras_test_scores = np.array([keras_test_by_url[row["job_url"]] for row in test_rows])
     report["pr_auc_drop"] = {
-        "encoder": pr_auc_drop(test_side, temporal_side),
-        "keras": pr_auc_drop((test_side[0], np.array([keras_test[r["job_url"]] for r in test_rows]), test_side[2]),
-                             (labels, np.array([keras_score[r["job_url"]] for r in rows]), groups)),
+        "encoder": pr_auc_drop((test_labels, test_margins, test_groups), (temporal_labels, temporal_margins, temporal_groups)),
+        "keras": pr_auc_drop(
+            (test_labels, keras_test_scores, test_groups),
+            (temporal_labels, keras_temporal_scores, temporal_groups),
+        ),
     }
 
-    hand = hand_rows(args.evals, "full_time.jsonl", LANE)
-    hand_margin = {r["job_url"]: r["margin"] for r in margins["hand/full_time"]}
-    hand_labels = np.array([r["label"] for r in hand])
-    hand_encoder = np.array([1 / (1 + np.exp(-hand_margin[r["job_url"]])) >= threshold for r in hand])
-    haiku = np.array(read_haiku_verdicts(args.results / "haiku_eval_full_time.txt", hand))
-    hand_rule = np.array([predict(r["title"], LANE) for r in hand])
-    encoder_right = hand_encoder == hand_labels
-    haiku_right = haiku == hand_labels
-    rule_right = hand_rule == hand_labels
-    versus = mcnemar(encoder_right.tolist(), haiku_right.tolist())
-    no_level = np.array([not names_level(r["title"]) for r in hand])
-    negatives = no_level & ~hand_labels
-    positives = int(hand_labels.sum())
-    report["hand_full_time"] = {
-        "rows": len(hand), "positives": positives,
-        "right": {"encoder": int(encoder_right.sum()), "haiku": int(haiku_right.sum()), "rule": int(rule_right.sum())},
-        "encoder_vs_haiku": {**versus, **paired_difference(versus["first_only_right"], versus["second_only_right"],
-                                                            len(hand))},
-        "encoder_vs_rule": mcnemar(encoder_right.tolist(), rule_right.tolist()),
-        "recall": {
-            "encoder": [int((hand_encoder & hand_labels).sum()), positives,
-                        wilson_interval(int((hand_encoder & hand_labels).sum()), positives)],
-            "haiku": [int((haiku & hand_labels).sum()), positives, wilson_interval(int((haiku & hand_labels).sum()), positives)],
-        },
-        "errors": {"encoder": int((~encoder_right).sum()), "haiku": int((~haiku_right).sum()),
-                   "shared": int((~encoder_right & ~haiku_right).sum())},
-        "no_level": {
-            "rows": int(no_level.sum()), "positives": int(hand_labels[no_level].sum()),
-            "rule_precision": float(hand_labels[no_level].sum() / no_level.sum()),
-            "encoder": vars(binary_metrics(hand_labels[no_level].tolist(), hand_encoder[no_level].tolist())),
-            "negatives": int(negatives.sum()),
-            "negatives_passed": {"rule": int(hand_rule[negatives].sum()), "encoder": int(hand_encoder[negatives].sum()),
-                                 "haiku": int(haiku[negatives].sum()),
-                                 "haiku_and_encoder": int((haiku & hand_encoder)[negatives].sum())},
-        },
-    }
+    report["hand_full_time"] = build_hand_section(args.evals, args.results, margins["hand/full_time"], threshold)
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2, default=float) + "\n")
     print(json.dumps(report, indent=2, default=float))
     return 0

@@ -1,15 +1,9 @@
-"""Score Qwen3-1.7B, zero-shot or with LoRA adapters, on the row sets the encoder reports.
+"""Score Qwen3-1.7B zero-shot or with LoRA adapters on dataset splits and hand sets.
 
-Each posting is read once by greedy decoding with thinking off, from the short instruction the training chats end on
-or, zero-shot, from the pipeline's own classify prompt. The verdict is the parsed answer, and its score is the
-probability of true over true and false at the token after each answer key, `"is_entry_level":`, or the product over
-an internship's three answers under the pipeline's prompt, since the pipeline puts one in reach only when all three
-are true, so the model reports the ranking metrics the encoder does. An answer that does not parse counts as out of
-reach with a score of 0 and is counted under unparsed. A parsed answer missing a key's true or false token, as in a
-zero-shot answer written without the space, takes its verdict as its score and is counted under unscored. The
-binary metrics are reported twice, on the verdict the model writes and on the score at the F1-best threshold over
-dev, the rule the encoder and the baselines report under. Each read is written to a JSONL file beside the result for error analysis, and the result carries the
-adapter's size and the seconds a posting takes, prefill included.
+Runs greedy decoding with thinking disabled, computes ranking scores from the
+``" true"`` vs. ``" false"`` softmax probability at each verdict key, reports
+both written-verdict and dev-thresholded metrics, and writes per-read JSONL
+records for paired analysis. Training lives in ``finetune.train``.
 """
 
 from __future__ import annotations
@@ -18,10 +12,11 @@ import argparse
 import json
 import sys
 import time
+from collections.abc import Mapping, Sequence
 from math import prod
 from pathlib import Path
 from statistics import median, quantiles
-from typing import Protocol
+from typing import Any, Protocol
 
 import mlx.core as mx
 import numpy as np
@@ -35,10 +30,24 @@ from evaluate.report import HAND_SETS, SPLITS, Row, format_table, read_jsonl, re
 from finetune.chat import MODEL, REVISION, parse_answer, prompt
 from finetune.policy import PolicyPrompt
 
-__all__ = ["VERDICT_KEY", "VERDICT_TOKENS", "Prompting", "Instruction", "Reader", "floor_agreement", "summary", "main"]
+__all__ = [
+    "Instruction",
+    "Prompting",
+    "Reader",
+    "VERDICT_KEY",
+    "VERDICT_TOKENS",
+    "floor_agreement",
+    "main",
+    "summary",
+]
 
 VERDICT_KEY = '"is_entry_level":'
+
+# Qwen3 tokenizer IDs for space-prefixed JSON booleans immediately following a colon.
 VERDICT_TOKENS = {" true": 830, " false": 895}
+
+# 20-quantile split yields the 95th percentile as its final cut point.
+P95_QUANTILE_GROUPS = 20
 
 
 class Prompting(Protocol):
@@ -52,7 +61,7 @@ class Prompting(Protocol):
 
 
 class Instruction:
-    """The short instruction the LoRA model trains on."""
+    """Compact instruction prompt used by the LoRA training chats."""
 
     max_tokens = 64
 
@@ -66,98 +75,144 @@ class Instruction:
         return parse_answer(text)
 
 
-def load_model(adapters: Path | None):
-    """Load the pinned base, with the LoRA weights in the adapters file when one is named."""
+def load_model(adapters: Path | None) -> tuple[Any, Any]:
+    """Load the pinned 4-bit base model and attach LoRA weights when ``adapters`` is given."""
     loaded = load(snapshot_download(MODEL, revision=REVISION))
     model, tokenizer = loaded[0], loaded[1]
+
     if adapters is not None:
         config = json.loads((adapters.parent / "adapter_config.json").read_text())
         linear_to_lora_layers(model, config["num_layers"], config["lora_parameters"])
         model.load_weights(str(adapters), strict=False)
+
     model.eval()
     return model, tokenizer
 
 
 class Reader:
-    """Read each posting once and serve the verdicts and scores the report asks for, keyed by the text the model reads."""
+    """Cache one greedy generation per unique posting text and serve verdicts and scores."""
 
-    def __init__(self, model, tokenizer, prompting: Prompting) -> None:
+    def __init__(self, model: Any, tokenizer: Any, prompting: Prompting) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.prompting = prompting
-        self.reads: dict[str, dict] = {}
+        self.reads: dict[str, dict[str, Any]] = {}
 
-    def read(self, row: Row) -> dict:
+    def read(self, row: Row) -> dict[str, Any]:
+        """Generate or retrieve the cached verdict, years floor, and probability score for ``row``."""
         text = model_text(row)
         if text in self.reads:
             return self.reads[text]
+
         chat = [{"role": "user", "content": self.prompting.prompt(row)}]
-        tokens = self.tokenizer.apply_chat_template(chat, add_generation_prompt=True, enable_thinking=False,
-                                                    tokenize=True, return_dict=False)
+        tokens = self.tokenizer.apply_chat_template(
+            chat,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            tokenize=True,
+            return_dict=False,
+        )
+
         started = time.perf_counter()
         keys = self.prompting.keys(row)
-        answer = ""
-        true_at: dict[str, float] = {}
+        verdict_token_ids = list(VERDICT_TOKENS.values())
+        answer_text = ""
+        true_probability_by_key: dict[str, float] = {}
+
         stream = stream_generate(self.model, self.tokenizer, tokens, max_tokens=self.prompting.max_tokens)
         for response in stream:
             for key in keys:
-                at_key = answer.rstrip().endswith(key)
-                if key not in true_at and at_key and response.token in VERDICT_TOKENS.values():
-                    pair = mx.softmax(response.logprobs[mx.array(list(VERDICT_TOKENS.values()))])
-                    true_at[key] = float(pair[0])
-            answer += response.text
-        seconds = time.perf_counter() - started
-        parsed = self.prompting.parse(answer, row)
-        score = prod(true_at.values()) if len(true_at) == len(keys) else None
-        record = {"job_url": row["job_url"], "lane": row["lane"], "answer": answer, "parsed": parsed is not None,
-                  "verdict": parsed[0] if parsed else False, "years_floor": parsed[1] if parsed else None,
-                  "score": score, "prompt_tokens": len(tokens), "seconds": seconds}
+                at_key = answer_text.rstrip().endswith(key)
+                if key not in true_probability_by_key and at_key and response.token in verdict_token_ids:
+                    pair_probabilities = mx.softmax(response.logprobs[mx.array(verdict_token_ids)])
+                    true_probability_by_key[key] = float(pair_probabilities[0])
+            answer_text += response.text
+        elapsed_seconds = time.perf_counter() - started
+
+        parsed = self.prompting.parse(answer_text, row)
         if parsed is None:
-            record["score"] = 0.0
-        elif score is None:
-            record["score"] = float(parsed[0])
+            verdict = False
+            years_floor: int | None = None
+            ranking_score = 0.0
+            unscored = False
+        else:
+            verdict, years_floor = parsed
+            if len(true_probability_by_key) == len(keys):
+                ranking_score = prod(true_probability_by_key.values())
+                unscored = False
+            else:
+                ranking_score = float(verdict)
+                unscored = True
+
+        record: dict[str, Any] = {
+            "job_url": row["job_url"],
+            "lane": row["lane"],
+            "answer": answer_text,
+            "parsed": parsed is not None,
+            "verdict": verdict,
+            "years_floor": years_floor,
+            "score": ranking_score,
+            "prompt_tokens": len(tokens),
+            "seconds": elapsed_seconds,
+        }
+        if unscored:
             record["unscored"] = True
+
         self.reads[text] = record
-        print(json.dumps({key: record[key] for key in ("job_url", "verdict", "years_floor", "score", "seconds")}),
-              flush=True)
+        log_entry = {key: record[key] for key in ("job_url", "verdict", "years_floor", "score", "seconds")}
+        print(json.dumps(log_entry), flush=True)
         return record
 
     def predict(self, rows: list[Row]) -> list[bool]:
-        return [self.read(row)["verdict"] for row in rows]
+        return [bool(self.read(row)["verdict"]) for row in rows]
 
     def scores(self, rows: list[Row]) -> list[float]:
-        return [self.read(row)["score"] for row in rows]
+        return [float(self.read(row)["score"]) for row in rows]
 
 
-def floor_agreement(reads: dict[str, dict], records: list[dict]) -> dict:
-    """Return how often a parsed answer's floor equals the label's, on the full-time records the model read."""
-    matched = []
+def floor_agreement(reads: Mapping[str, Mapping[str, Any]], records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Return exact years-floor agreement over parsed full-time records present in ``reads``."""
+    matched: list[bool] = []
     for record in records:
         read = reads.get(model_text(record))
         if record["lane"] != "full_time" or read is None or not read["parsed"]:
             continue
         matched.append(read["years_floor"] == record["years_floor"])
-    return {"rows": len(matched), "agreement": sum(matched) / len(matched) if matched else None}
+
+    if matched:
+        agreement: float | None = sum(matched) / len(matched)
+    else:
+        agreement = None
+    return {"rows": len(matched), "agreement": agreement}
 
 
-def summary(reads: dict[str, dict]) -> dict:
-    """Return the counts of reads that did not parse or carried no verdict token, and the seconds and prompt tokens."""
-    seconds = [read["seconds"] for read in reads.values()]
+def summary(reads: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Summarize read count, parse/score failures, latency percentiles, and median prompt length."""
+    seconds = [float(read["seconds"]) for read in reads.values()]
+    if len(seconds) > 1:
+        p95_seconds = quantiles(seconds, n=P95_QUANTILE_GROUPS)[-1]
+    else:
+        p95_seconds = seconds[0]
+
     return {
         "reads": len(reads),
         "unparsed": sum(not read["parsed"] for read in reads.values()),
-        "unscored": sum(read.get("unscored", False) for read in reads.values()),
+        "unscored": sum(bool(read.get("unscored", False)) for read in reads.values()),
         "seconds_median": median(seconds),
-        "seconds_p95": quantiles(seconds, n=20)[-1] if len(seconds) > 1 else seconds[0],
+        "seconds_p95": p95_seconds,
         "prompt_tokens_median": median(read["prompt_tokens"] for read in reads.values()),
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--adapters", type=Path, default=None, help="an adapters file; the base alone when omitted")
-    parser.add_argument("--prompt", choices=("instruction", "policy"), default="instruction",
-                        help="the training chats' short instruction, or the pipeline's classify prompt")
+    parser.add_argument(
+        "--prompt",
+        choices=("instruction", "policy"),
+        default="instruction",
+        help="the training chats' short instruction, or the pipeline's classify prompt",
+    )
     parser.add_argument("--pipeline", type=Path, default=Path("../job-search-automation"))
     parser.add_argument("--splits", nargs="*", default=list(SPLITS), choices=SPLITS)
     parser.add_argument("--hand", action="store_true", help="also score the hand-labeled sets")
@@ -169,31 +224,50 @@ def main(argv: list[str] | None = None) -> int:
     prompting: Prompting = Instruction()
     if args.prompt == "policy":
         prompting = PolicyPrompt(args.pipeline, args.dataset / "manifest.json")
-    model, tokenizer = load_model(args.adapters)
-    reader = Reader(model, tokenizer, prompting)
-    hand_sets = HAND_SETS if args.hand else ()
-    dev = split_rows(args.dataset, "dev")
-    threshold = best_threshold([row["label"] for row in dev], np.array(reader.scores(dev)))
 
-    def thresholded(rows: list[Row]) -> list[bool]:
-        return [value >= threshold for value in reader.scores(rows)]
+    try:
+        model, tokenizer = load_model(args.adapters)
+        reader = Reader(model, tokenizer, prompting)
+        hand_sets = HAND_SETS if args.hand else ()
+        dev_rows = split_rows(args.dataset, "dev")
+        dev_labels = [row["label"] for row in dev_rows]
+        threshold = best_threshold(dev_labels, np.array(reader.scores(dev_rows)))
 
-    results = report(args.dataset, args.evals, reader.predict, reader.scores, splits=args.splits, hand_sets=hand_sets)
-    at_threshold = report(args.dataset, args.evals, thresholded, splits=args.splits, hand_sets=hand_sets)
-    if isinstance(prompting, PolicyPrompt):
-        prompting.close()
+        def thresholded(rows: list[Row]) -> list[bool]:
+            return [value >= threshold for value in reader.scores(rows)]
+
+        results = report(args.dataset, args.evals, reader.predict, reader.scores, splits=args.splits, hand_sets=hand_sets)
+        at_threshold = report(args.dataset, args.evals, thresholded, splits=args.splits, hand_sets=hand_sets)
+    finally:
+        if isinstance(prompting, PolicyPrompt):
+            prompting.close()
+
     floors = {split: floor_agreement(reader.reads, read_jsonl(args.dataset / f"{split}.jsonl")) for split in args.splits}
+    if args.adapters is None:
+        adapters_path: str | None = None
+        adapter_bytes: int | None = None
+    else:
+        adapters_path = str(args.adapters)
+        adapter_bytes = args.adapters.stat().st_size
+
     output = {
-        "model": MODEL, "revision": REVISION, "prompt": args.prompt,
-        "adapters": None if args.adapters is None else str(args.adapters),
-        "adapter_bytes": None if args.adapters is None else args.adapters.stat().st_size,
-        **summary(reader.reads), "years_floor": floors, "results": results,
-        "threshold": threshold, "results_at_threshold": at_threshold,
+        "model": MODEL,
+        "revision": REVISION,
+        "prompt": args.prompt,
+        "adapters": adapters_path,
+        "adapter_bytes": adapter_bytes,
+        **summary(reader.reads),
+        "years_floor": floors,
+        "results": results,
+        "threshold": threshold,
+        "results_at_threshold": at_threshold,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(output, indent=2) + "\n")
+
     reads_path = args.out.with_name(f"{args.out.stem}_reads.jsonl")
     reads_path.write_text("".join(json.dumps(read) + "\n" for read in reader.reads.values()))
+
     print(format_table(results))
     print(f"at the dev threshold {threshold:.3f}")
     print(format_table(at_threshold))

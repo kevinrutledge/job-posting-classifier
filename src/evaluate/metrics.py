@@ -1,4 +1,9 @@
-"""Binary metrics on is_entry_level, the numbers every model in this repo reports against the same rows."""
+"""Binary classification, ranking, threshold selection, and calibration metrics for ``is_entry_level``.
+
+Provides the metric calculations shared across baselines, encoders, and
+fine-tuned models. Leaves out dataset loading, formatting, and bootstrap
+intervals (handled by ``evaluate.report`` and ``evaluate.intervals``).
+"""
 
 from __future__ import annotations
 
@@ -8,11 +13,23 @@ from dataclasses import dataclass
 import numpy as np
 from sklearn.metrics import average_precision_score, roc_auc_score
 
-__all__ = ["BinaryMetrics", "binary_metrics", "RankingMetrics", "ranking_metrics", "best_threshold", "calibration_error"]
+__all__ = [
+    "BinaryMetrics",
+    "RankingMetrics",
+    "best_threshold",
+    "binary_metrics",
+    "calibration_error",
+    "ranking_metrics",
+]
+
+# Fallback decision cut when no candidate threshold produces a true positive.
+DEFAULT_THRESHOLD = 0.5
 
 
 @dataclass(frozen=True)
 class BinaryMetrics:
+    """Confusion-matrix counts and derived rates; rates are ``None`` when their denominator is zero."""
+
     rows: int
     positives: int
     predicted: int
@@ -24,75 +41,113 @@ class BinaryMetrics:
 
 
 def binary_metrics(labels: Sequence[bool], predictions: Sequence[bool]) -> BinaryMetrics:
-    """Count the confusion matrix and return the metrics, None where a denominator is zero."""
+    """Compute binary classification counts and rates, raising ``ValueError`` on mismatched lengths."""
     if len(labels) != len(predictions):
         raise ValueError("labels and predictions differ in length")
-    rows = len(labels)
-    positives = sum(labels)
-    predicted = sum(predictions)
-    true_positives = 0
-    correct = 0
+
+    row_count = len(labels)
+    positive_count = sum(labels)
+    predicted_count = sum(predictions)
+    true_positive_count = 0
+    correct_count = 0
+
     for label, prediction in zip(labels, predictions, strict=True):
         if label and prediction:
-            true_positives += 1
+            true_positive_count += 1
         if label == prediction:
-            correct += 1
+            correct_count += 1
 
-    accuracy = None
-    if rows:
-        accuracy = correct / rows
-    precision = None
-    if predicted:
-        precision = true_positives / predicted
-    recall = None
-    if positives:
-        recall = true_positives / positives
-    f1 = None
+    accuracy: float | None = None
+    if row_count:
+        accuracy = correct_count / row_count
+
+    precision: float | None = None
+    if predicted_count:
+        precision = true_positive_count / predicted_count
+
+    recall: float | None = None
+    if positive_count:
+        recall = true_positive_count / positive_count
+
+    f1: float | None = None
     if precision and recall:
         f1 = 2 * precision * recall / (precision + recall)
-    return BinaryMetrics(rows, positives, predicted, true_positives, accuracy, precision, recall, f1)
+
+    return BinaryMetrics(
+        rows=row_count,
+        positives=positive_count,
+        predicted=predicted_count,
+        true_positives=true_positive_count,
+        accuracy=accuracy,
+        precision=precision,
+        recall=recall,
+        f1=f1,
+    )
 
 
 @dataclass(frozen=True)
 class RankingMetrics:
+    """Threshold-free ROC-AUC and PR-AUC; both are ``None`` when ``labels`` has fewer than two classes."""
+
     roc_auc: float | None
     pr_auc: float | None
 
 
 def ranking_metrics(labels: Sequence[bool], scores: Sequence[float]) -> RankingMetrics:
-    """Return ROC-AUC and average precision, None when the rows hold one class."""
+    """Compute ROC-AUC and average precision, returning ``None`` fields on single-class inputs."""
     if len(set(labels)) < 2:
-        return RankingMetrics(None, None)
-    return RankingMetrics(float(roc_auc_score(labels, scores)), float(average_precision_score(labels, scores)))
+        return RankingMetrics(roc_auc=None, pr_auc=None)
+
+    roc_auc = float(roc_auc_score(labels, scores))
+    pr_auc = float(average_precision_score(labels, scores))
+    return RankingMetrics(roc_auc=roc_auc, pr_auc=pr_auc)
 
 
 def best_threshold(labels: list[bool], scores: np.ndarray) -> float:
-    """Return the score threshold that maximizes F1 over the given rows."""
-    best, best_f1 = 0.5, -1.0
+    """Return the threshold among observed ``scores`` values that maximizes binary F1."""
+    label_array = np.array(labels, dtype=bool)
+    positive_count = int(label_array.sum())
+    best_threshold_value = DEFAULT_THRESHOLD
+    best_f1 = -1.0
+
     for threshold in np.unique(scores):
         predicted = scores >= threshold
-        true_positives = int(np.sum(predicted & np.array(labels)))
+        true_positives = int(np.sum(predicted & label_array))
         if true_positives == 0:
             continue
-        precision = true_positives / int(np.sum(predicted))
-        recall = true_positives / sum(labels)
+
+        predicted_count = int(np.sum(predicted))
+        precision = true_positives / predicted_count
+        recall = true_positives / positive_count
         f1 = 2 * precision * recall / (precision + recall)
         if f1 > best_f1:
-            best, best_f1 = float(threshold), f1
-    return best
+            best_threshold_value = float(threshold)
+            best_f1 = f1
+
+    return best_threshold_value
 
 
 def calibration_error(probs: Sequence[float], labels: Sequence[bool], bins: int) -> float:
-    """Return the expected calibration error over equal-width bins of the in-reach probability."""
-    p = np.asarray(probs, dtype=float)
-    y = np.asarray(labels, dtype=float)
+    """Return expected calibration error across ``bins`` equal-width probability intervals on ``[0, 1]``."""
+    probabilities = np.asarray(probs, dtype=float)
+    targets = np.asarray(labels, dtype=float)
     edges = np.linspace(0, 1, bins + 1)
-    total = 0.0
-    for i in range(bins):
-        if i == bins - 1:
-            in_bin = (p >= edges[i]) & (p <= edges[i + 1])
+
+    weighted_gap = 0.0
+    for bin_index in range(bins):
+        lower = edges[bin_index]
+        upper = edges[bin_index + 1]
+        if bin_index == bins - 1:
+            in_bin = (probabilities >= lower) & (probabilities <= upper)
         else:
-            in_bin = (p >= edges[i]) & (p < edges[i + 1])
-        if in_bin.any():
-            total += in_bin.sum() * abs(p[in_bin].mean() - y[in_bin].mean())
-    return total / len(p)
+            in_bin = (probabilities >= lower) & (probabilities < upper)
+
+        if not in_bin.any():
+            continue
+
+        bin_count = float(in_bin.sum())
+        mean_probability = float(probabilities[in_bin].mean())
+        mean_target = float(targets[in_bin].mean())
+        weighted_gap += bin_count * abs(mean_probability - mean_target)
+
+    return weighted_gap / len(probabilities)

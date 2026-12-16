@@ -1,15 +1,11 @@
-"""Train the classical baseline, TF-IDF features into logistic regression, and score it on every row set the repo reports.
+"""Train and evaluate the calibrated two-column TF-IDF logistic regression baseline.
 
-The TensorFlow baseline scored below the title rule on full-time F1, so the encoder's lead over it says little. This model
-reads the text Haiku read, the lane token and the title as one column and the first 6,000 characters of the description
-as another, each with its own TF-IDF. With the title mixed into the description, its level words were a handful of
-tokens among thousands, and the model reached 0.47 to 0.51 precision where the title rule holds 0.76 at the same
-recall. It follows scikit-learn's guidance for linear models on text: sublinear term frequency, and no class weights,
-since reweighting the classes shifts the predicted probabilities. The regularization strength and the n-gram range are
-chosen on dev PR-AUC over a fixed grid, the tuning budget, extended once past the edge its first best point sat on. The
-chosen model is calibrated by isotonic regression over five folds of train, since its dev calibration error was 0.089
-uncalibrated, and the decision threshold maximizes F1 on dev, the rule every model here reports under. The run names
-the pinned dataset it read, so the result traces to committed bytes.
+Vectorizes lane-prefixed titles separately from truncated descriptions using
+sublinear TF-IDF, selects ``C`` and n-gram range over a fixed grid by dev
+PR-AUC, applies five-fold isotonic calibration on train, picks the
+F1-maximizing dev threshold, and writes the joblib model and JSON report.
+Leaves out class reweighting (which distorts calibrated probabilities) and
+neural encoders.
 """
 
 from __future__ import annotations
@@ -19,7 +15,7 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import joblib
 import numpy as np
@@ -33,93 +29,126 @@ from sklearn.pipeline import Pipeline, make_pipeline
 from evaluate.metrics import best_threshold, calibration_error, ranking_metrics
 from evaluate.report import Row, format_table, report, split_rows
 
-__all__ = ["main", "model_columns", "fit", "calibrated", "probabilities", "select", "GRID"]
+__all__ = ["GRID", "Params", "calibrated", "fit", "main", "model_columns", "probabilities", "select"]
 
+# Matches the description character window Haiku receives when labeling postings.
 MAX_DESCRIPTION = 6000
 LANE_TOKENS = {"full_time": "lanefulltime", "internship": "laneinternship"}
 SEED = 0
-# a term in a single posting carries no pattern to learn
+# Terms appearing in only one posting carry no generalizable signal.
 MIN_DF = 2
+# High iteration cap ensures liblinear converges even at weak regularization (C=1000).
+MAX_ITER = 5000
 CALIBRATION_BINS = 15
 CALIBRATION_FOLDS = 5
+GRID_C_VALUES = (0.1, 1.0, 10.0, 100.0, 300.0, 1000.0)
+GRID_MAX_NGRAMS = (1, 2)
+MANIFEST_KEYS = ("database", "database_sha256", "cutoff", "fingerprints", "files", "code")
 
 
 class Params(TypedDict):
+    """Single grid point pairing inverse regularization strength ``c`` with n-gram bounds."""
+
     c: float
     ngrams: list[int]
 
 
 GRID: tuple[Params, ...] = tuple(
-    Params(c=c, ngrams=[1, top]) for c in (0.1, 1.0, 10.0, 100.0, 300.0, 1000.0) for top in (1, 2)
+    Params(c=regularization, ngrams=[1, max_ngram])
+    for regularization in GRID_C_VALUES
+    for max_ngram in GRID_MAX_NGRAMS
 )
 
 
 def model_columns(row: Row) -> tuple[str, str]:
-    return f"{LANE_TOKENS[row['lane']]} {row['title']}", row["description"][:MAX_DESCRIPTION]
+    """Return ``(lane_and_title, truncated_description)`` inputs for the two TF-IDF columns."""
+    lane_and_title = f"{LANE_TOKENS[row['lane']]} {row['title']}"
+    truncated_description = row["description"][:MAX_DESCRIPTION]
+    return lane_and_title, truncated_description
 
 
 def features(rows: Sequence[Row]) -> np.ndarray:
+    """Build the two-column object array expected by the ``ColumnTransformer``."""
     return np.array([model_columns(row) for row in rows], dtype=object)
 
 
 def unfit(c: float, ngrams: Sequence[int]) -> Pipeline:
-    """Return the title and description vectorizers and the logistic regression, not yet fit."""
-    grams = (ngrams[0], ngrams[1])
-    columns = ColumnTransformer([
-        ("title", TfidfVectorizer(sublinear_tf=True, ngram_range=grams, min_df=MIN_DF), 0),
-        ("description", TfidfVectorizer(sublinear_tf=True, ngram_range=grams, min_df=MIN_DF), 1),
-    ])
-    return make_pipeline(columns, LogisticRegression(C=c, solver="liblinear", max_iter=5000, random_state=SEED))
+    """Return an unfitted two-column TF-IDF and ``LogisticRegression`` pipeline."""
+    ngram_range = (ngrams[0], ngrams[1])
+
+    # Vectorize title separately so short seniority keywords are not drowned out by long descriptions.
+    title_vectorizer = TfidfVectorizer(sublinear_tf=True, ngram_range=ngram_range, min_df=MIN_DF)
+    description_vectorizer = TfidfVectorizer(sublinear_tf=True, ngram_range=ngram_range, min_df=MIN_DF)
+    columns = ColumnTransformer([("title", title_vectorizer, 0), ("description", description_vectorizer, 1)])
+    classifier = LogisticRegression(C=c, solver="liblinear", max_iter=MAX_ITER, random_state=SEED)
+    return make_pipeline(columns, classifier)
 
 
 def labels_of(rows: Sequence[Row]) -> list[bool]:
+    """Extract boolean labels from ``rows``."""
     return [bool(row["label"]) for row in rows]
 
 
 def fit(rows: Sequence[Row], c: float, ngrams: Sequence[int]) -> Pipeline:
-    """Fit the vectorizers and the logistic regression on the rows."""
+    """Fit the uncalibrated TF-IDF logistic regression pipeline on ``rows``."""
     return unfit(c, ngrams).fit(features(rows), labels_of(rows))
 
 
 def calibrated(rows: Sequence[Row], c: float, ngrams: Sequence[int]) -> CalibratedClassifierCV:
-    """Fit the model with isotonic calibration over folds of the rows, each fold's model calibrated on the rest."""
+    """Fit the pipeline with cross-validated isotonic calibration over ``CALIBRATION_FOLDS`` folds."""
     model = CalibratedClassifierCV(unfit(c, ngrams), method="isotonic", cv=CALIBRATION_FOLDS)
     return model.fit(features(rows), labels_of(rows))
 
 
 def probabilities(model: BaseEstimator, rows: Sequence[Row]) -> np.ndarray:
+    """Return predicted positive-class probabilities for ``rows``."""
     return model.predict_proba(features(rows))[:, 1]
 
 
-def select(train: Sequence[Row], dev: Sequence[Row]) -> tuple[Params, list[dict]]:
-    """Fit every grid point on train and return the one with the best dev PR-AUC, with every point's score."""
-    labels = [bool(row["label"]) for row in dev]
+def select(train: Sequence[Row], dev: Sequence[Row]) -> tuple[Params, list[dict[str, Any]]]:
+    """Evaluate every point in ``GRID`` on ``dev`` PR-AUC and return ``(best_params, score_table)``."""
+    dev_labels = labels_of(dev)
     scored: list[tuple[float, Params]] = []
+
     for params in GRID:
         model = fit(train, params["c"], params["ngrams"])
-        pr_auc = ranking_metrics(labels, probabilities(model, dev).tolist()).pr_auc
-        scored.append((pr_auc if pr_auc is not None else float("nan"), params))
-    best = max(scored, key=lambda entry: entry[0])[1]
-    return best, [{"params": params, "dev_pr_auc": pr_auc} for pr_auc, params in scored]
+        dev_scores = probabilities(model, dev).tolist()
+        pr_auc = ranking_metrics(dev_labels, dev_scores).pr_auc
+        if pr_auc is None:
+            score_value = float("nan")
+        else:
+            score_value = pr_auc
+        scored.append((score_value, params))
+
+    best_entry = max(scored, key=lambda entry: entry[0])
+    best_params = best_entry[1]
+    score_table = [{"params": params, "dev_pr_auc": pr_auc} for pr_auc, params in scored]
+    return best_params, score_table
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    """CLI entrypoint for training, calibrating, saving, and scoring the TF-IDF baseline."""
+    summary = (__doc__ or "").splitlines()[0]
+    parser = argparse.ArgumentParser(description=summary)
     parser.add_argument("--dataset", type=Path, default=Path("data/datasets/jobs-2026-11-22"))
     parser.add_argument("--evals", type=Path, default=Path("../job-search-automation/evals"))
     parser.add_argument("--model", type=Path, default=Path("models/logistic_tfidf.joblib"))
     parser.add_argument("--out", type=Path, default=Path("data/results/logistic_tfidf.json"))
     args = parser.parse_args(argv)
 
-    train = split_rows(args.dataset, "train")
-    dev = split_rows(args.dataset, "dev")
-    params, table = select(train, dev)
-    dev_labels = labels_of(dev)
-    uncalibrated_error = calibration_error(probabilities(fit(train, params["c"], params["ngrams"]), dev).tolist(),
-                                           dev_labels, CALIBRATION_BINS)
-    model = calibrated(train, params["c"], params["ngrams"])
-    dev_probabilities = probabilities(model, dev)
+    train_rows = split_rows(args.dataset, "train")
+    dev_rows = split_rows(args.dataset, "dev")
+    best_params, grid_scores = select(train_rows, dev_rows)
+    dev_labels = labels_of(dev_rows)
+
+    uncalibrated_model = fit(train_rows, best_params["c"], best_params["ngrams"])
+    uncalibrated_probabilities = probabilities(uncalibrated_model, dev_rows).tolist()
+    uncalibrated_error = calibration_error(uncalibrated_probabilities, dev_labels, CALIBRATION_BINS)
+
+    model = calibrated(train_rows, best_params["c"], best_params["ngrams"])
+    dev_probabilities = probabilities(model, dev_rows)
     threshold = best_threshold(dev_labels, dev_probabilities)
+    calibrated_error = calibration_error(dev_probabilities.tolist(), dev_labels, CALIBRATION_BINS)
 
     def scores(rows: list[Row]) -> list[float]:
         return probabilities(model, rows).tolist()
@@ -129,13 +158,13 @@ def main(argv: list[str] | None = None) -> int:
 
     results = report(args.dataset, args.evals, predict, scores)
     manifest = json.loads((args.dataset / "manifest.json").read_text())
-    calibrated_error = calibration_error(dev_probabilities.tolist(), dev_labels, CALIBRATION_BINS)
-    run = {
+    dataset_metadata = {key: manifest.get(key) for key in MANIFEST_KEYS}
+
+    run: dict[str, Any] = {
         "seed": SEED,
-        "dataset": {key: manifest.get(key) for key in ("database", "database_sha256", "cutoff", "fingerprints",
-                                                         "files", "code")},
-        "grid": table,
-        "params": params,
+        "dataset": dataset_metadata,
+        "grid": grid_scores,
+        "params": best_params,
         "threshold": threshold,
         "dev_calibration_error": {"uncalibrated": uncalibrated_error, "calibrated": calibrated_error},
         "results": results,
@@ -144,8 +173,11 @@ def main(argv: list[str] | None = None) -> int:
     joblib.dump(model, args.model)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(run, indent=2) + "\n")
-    print(f"picked C {params['c']} n-grams {params['ngrams']}, threshold {threshold:.3f}, dev calibration error "
-          f"{uncalibrated_error:.4f} uncalibrated, {calibrated_error:.4f} calibrated")
+
+    print(
+        f"picked C {best_params['c']} n-grams {best_params['ngrams']}, threshold {threshold:.3f}, "
+        f"dev calibration error {uncalibrated_error:.4f} uncalibrated, {calibrated_error:.4f} calibrated"
+    )
     print(format_table(results))
     return 0
 

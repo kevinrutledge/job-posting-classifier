@@ -1,12 +1,13 @@
-"""The ms-marco-MiniLM-L6-v2 cross-encoder the retrieval evals score, loaded from a bundle retrieval.export_onnx writes.
+"""Score query-posting pairs with the ``ms-marco-MiniLM-L6-v2`` ONNX cross-encoder.
 
-The service does not serve it, since it lowered every metric on the posting queries and on the natural-language
-queries. The evals keep it as the reranking arm. Each pair runs alone, the batch the parity check timed.
+Used only by offline retrieval evaluations as the reranking arm; the production
+service does not load this model because reranking lowered search metrics.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -17,12 +18,14 @@ __all__ = ["Reranker"]
 
 
 class Reranker(Bundle):
-    def score(self, query: dict, postings: Sequence[dict]) -> list[float]:
-        """Return the cross-encoder's score of each posting against the query, higher for a closer match."""
+    """Cross-encoder ONNX bundle scoring one ``(query, passage)`` pair per call."""
+
+    def score(self, query: Mapping[str, Any], postings: Sequence[Mapping[str, Any]]) -> list[float]:
+        """Return relevance scores for ``postings`` against ``query`` (higher is more relevant)."""
         return self.score_texts(posting_text(query), [posting_text(posting) for posting in postings])
 
     def score_texts(self, query: str, texts: Sequence[str]) -> list[float]:
-        """Return the cross-encoder's score of each text against the query text."""
+        """Return relevance scores for raw passage ``texts`` against ``query``."""
         scores: list[float] = []
         for text in texts:
             encoding = self.tokenizer.encode(query, text)

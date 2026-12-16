@@ -1,13 +1,16 @@
-"""Check whether temperature scaling changes which rows the cascade answers.
+"""Verify that scalar temperature scaling leaves cascade answered-row sets unchanged.
 
-The cascade picks each band's threshold on dev from rows sorted by probability, and dividing the margin by a positive
-temperature keeps that order, so the bands should cut the same dev rows and answer the same test rows at any
-temperature. This reruns the cascade from the cached margins at the fitted temperature and at 1 and compares the
-answered rows one by one, with each band's size and errors on dev and on the scored split.
+Recomputes cascade thresholds from cached margins at both the fitted dev
+temperature and temperature 1.0, then checks per target, split, and lane that
+both temperatures answer identical job URLs.
 """
 
+from __future__ import annotations
+
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from encoder.cascade import LANES, TARGETS, cascade_thresholds, fit_temperature, probabilities
 
@@ -15,49 +18,77 @@ __all__ = ["main"]
 
 CACHE = Path("data/results/encoder_margins.json")
 OUT = Path("data/results/temperature_order.json")
+SCORED_SPLITS = ("test", "temporal_test")
 
 
-def bands(rows: list[dict], temperature: float, low: float, high: float) -> dict[str, int]:
-    probs = probabilities([r["margin"] for r in rows], temperature)
-    high_rows = [r for r, p in zip(rows, probs, strict=True) if p >= high]
-    low_rows = [r for r, p in zip(rows, probs, strict=True) if p <= low]
-    return {"high": len(high_rows), "high_errors": sum(not r["label"] for r in high_rows),
-            "low": len(low_rows), "low_errors": sum(r["label"] for r in low_rows)}
+def bands(rows: Sequence[Mapping[str, Any]], temperature: float, low: float, high: float) -> dict[str, int]:
+    """Count rows and errors falling into the high and low cascade bands."""
+    calibrated = probabilities([row["margin"] for row in rows], temperature)
+    high_rows: list[Mapping[str, Any]] = []
+    low_rows: list[Mapping[str, Any]] = []
+
+    for row, probability in zip(rows, calibrated, strict=True):
+        if probability >= high:
+            high_rows.append(row)
+        elif probability <= low:
+            low_rows.append(row)
+
+    return {
+        "high": len(high_rows),
+        "high_errors": sum(not row["label"] for row in high_rows),
+        "low": len(low_rows),
+        "low_errors": sum(row["label"] for row in low_rows),
+    }
 
 
-def answered(rows: list[dict], temperature: float, low: float, high: float) -> set[str]:
-    probs = probabilities([r["margin"] for r in rows], temperature)
-    return {r["job_url"] for r, p in zip(rows, probs, strict=True) if p >= high or p <= low}
+def answered(rows: Sequence[Mapping[str, Any]], temperature: float, low: float, high: float) -> set[str]:
+    """Return job URLs answered (not deferred) under ``(low, high)`` at ``temperature``."""
+    calibrated = probabilities([row["margin"] for row in rows], temperature)
+    answered_urls: set[str] = set()
+
+    for row, probability in zip(rows, calibrated, strict=True):
+        if probability >= high or probability <= low:
+            answered_urls.add(row["job_url"])
+
+    return answered_urls
 
 
 def main() -> int:
     scored = json.loads(CACHE.read_text())
-    dev = scored["dev"]
-    fitted = fit_temperature([r["margin"] for r in dev], [r["label"] for r in dev])
-    report: dict[str, object] = {"temperature": fitted}
+    dev_rows = scored["dev"]
+    fitted_temperature = fit_temperature([row["margin"] for row in dev_rows], [row["label"] for row in dev_rows])
+    report: dict[str, Any] = {"temperature": fitted_temperature}
+
     for target in TARGETS:
         for lane in LANES:
-            lane_dev = [r for r in dev if r["lane"] == lane]
-            labels = [r["label"] for r in lane_dev]
-            cuts = {}
-            for name, temperature in (("fitted", fitted), ("one", 1.0)):
-                probs = probabilities([r["margin"] for r in lane_dev], temperature)
-                cuts[name] = (temperature, *cascade_thresholds(probs, labels, target))
+            lane_dev = [row for row in dev_rows if row["lane"] == lane]
+            dev_margins = [row["margin"] for row in lane_dev]
+            dev_labels = [row["label"] for row in lane_dev]
+
+            cuts: dict[str, tuple[float, float, float]] = {}
+            for name, temperature in (("fitted", fitted_temperature), ("one", 1.0)):
+                dev_probabilities = probabilities(dev_margins, temperature)
+                low, high = cascade_thresholds(dev_probabilities, dev_labels, target)
+                cuts[name] = (temperature, low, high)
+
             dev_bands = bands(lane_dev, *cuts["fitted"])
-            for split in ("test", "temporal_test"):
-                rows = [r for r in scored[split] if r["lane"] == lane]
-                if not rows:
+            for split in SCORED_SPLITS:
+                split_rows = [row for row in scored[split] if row["lane"] == lane]
+                if not split_rows:
                     continue
-                sets = {name: answered(rows, *cut) for name, cut in cuts.items()}
+
+                answered_sets = {name: answered(split_rows, *cut) for name, cut in cuts.items()}
                 report[f"{target}/{split}/{lane}"] = {
-                    "answered_fitted": len(sets["fitted"]),
-                    "answered_one": len(sets["one"]),
-                    "same_rows": sets["fitted"] == sets["one"],
+                    "answered_fitted": len(answered_sets["fitted"]),
+                    "answered_one": len(answered_sets["one"]),
+                    "same_rows": answered_sets["fitted"] == answered_sets["one"],
                     "thresholds_fitted": cuts["fitted"][1:],
                     "thresholds_one": cuts["one"][1:],
                     "dev_bands": dev_bands,
-                    "bands": bands(rows, *cuts["fitted"]),
+                    "bands": bands(split_rows, *cuts["fitted"]),
                 }
+
+    OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     return 0

@@ -1,25 +1,9 @@
-"""Score BM25, each embedder, their RRF fusion, and the fusion reranked, on the pipeline's labeled same-posting set.
+"""Benchmark BM25, dense embedders, RRF fusion, and reranking on the same-posting evaluation set.
 
-The corpus is the 250 labeled postings in evals/same_posting_postings.jsonl and a seeded sample of 2,000 dataset rows
-as distractors, leaving out a row whose url or description is one of the 250, since an unlabeled copy of a query would
-score as a miss. Every labeled posting is a query, its own row left out of its results. BM25 is SQLite FTS5's over the
-title and the description, queried with the OR of the query's distinct words. Each embedder ranks by cosine. RRF fuses
-BM25's top 100 with an embedder's at k = 60, and the reranker rescores the fused top 50, the rest kept below them in
-fused order.
-
-Two tasks read the rankings. The search queries in evals/search_queries.jsonl are scored with ranx, recall at 10 and
-50, MRR, and nDCG at 10, each system against the others by Fisher's randomization test. The 252 labeled pairs are
-scored by the rank each side gives the other, the better of the two, so a pair labeled one posting should rank first
-and one labeled two postings is a hard negative. Each embedder's cosine and the reranker's score, the mean of both
-orders, are scored as a join rule too, the pairs labeled one posting it joins at the highest threshold that joins no
-pair labeled two, the rule core/dedup.py is tested against. Both tasks report the slice the pipeline's PostingIndex
-misses, the queries with a relevant row it does not join and the same pairs it does not join, from the file
-tools.posting_index_joins writes.
-
-Corpus vectors are computed on four threads, the fastest on the M3's four performance cores, and cached under
-data/retrieval by bundle id. Latency is the serving path's at batch 1 on two threads, from the parity check's timings,
-with a brute-force search over the catalog's vectors timed here. The index size and the backfill time are computed at
-the catalog's size.
+Scores search quality (recall, MRR, nDCG with Fisher's randomization test),
+same-posting pair ranks, zero-false-join thresholds, and catalog-scale CPU
+costs. Natural-language search evaluation on the harder corpus lives in
+``retrieval.search_eval``.
 """
 
 from __future__ import annotations
@@ -30,8 +14,10 @@ import random
 import sqlite3
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from ranx import Qrels, Run, compare
@@ -41,124 +27,224 @@ from retrieval.reranker import Reranker
 from retrieval.systems import POOL, RunScores, bm25_runs, dense_runs, ranked, rerank_runs, rrf
 from serve.retrieval import Embedder
 
-__all__ = ["main", "corpus_rows", "pair_ranks", "zero_false_joins", "auc"]
+__all__ = ["auc", "corpus_rows", "main", "pair_ranks", "zero_false_joins"]
 
 EMBEDDERS = ("bge-small-en-v1.5", "gte-modernbert-base")
 RERANKER = "ms-marco-minilm-l6-v2"
 DISTRACTORS = 2000
 SEED = 0
 RERANK_DEPTH = 50
+
+# Matches the four performance cores on Apple M3 for offline corpus embedding.
 CORPUS_THREADS = 4
+
+TOP_PAIR_CUTOFF = 10
+TIMING_TRIALS = 5
+FLOAT32_BYTES = 4
+BYTES_PER_MB = 1e6
+SECONDS_PER_HOUR = 3600.0
 METRICS = ["recall@10", "recall@50", "mrr@100", "ndcg@10"]
 
-def corpus_rows(labeled: Sequence[dict], dataset: Sequence[dict], size: int, seed: int) -> list[dict]:
-    """Return the labeled postings and a seeded sample of dataset rows that are none of them."""
-    urls = {row["job_url"] for row in labeled}
-    descriptions = {row["description"] for row in labeled}
-    candidates = [row for row in dataset if row["job_url"] not in urls and row["description"] not in descriptions]
+
+def corpus_rows(
+    labeled: Sequence[Mapping[str, Any]],
+    dataset: Sequence[Mapping[str, Any]],
+    size: int,
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Combine ``labeled`` postings with ``size`` seeded distractors excluding matching URLs or descriptions."""
+    labeled_urls = {row["job_url"] for row in labeled}
+    labeled_descriptions = {row["description"] for row in labeled}
+    candidates = [
+        row
+        for row in dataset
+        if row["job_url"] not in labeled_urls and row["description"] not in labeled_descriptions
+    ]
+
     sample = random.Random(seed).sample(candidates, size)
-    return [{key: row[key] for key in ("job_url", "title", "description")} for row in [*labeled, *sample]]
+    combined = [*labeled, *sample]
+    return [{key: row[key] for key in ("job_url", "title", "description")} for row in combined]
 
 
-def pair_ranks(run: RunScores, pairs: Sequence[dict]) -> list[int | None]:
-    """Return the better of the ranks each side of a pair gives the other, None when neither is in the other's pool."""
+def pair_ranks(run: RunScores, pairs: Sequence[Mapping[str, Any]]) -> list[int | None]:
+    """Return the better (smaller) 1-based rank each side of a pair gives the other, or ``None`` if absent."""
     ranks: list[int | None] = []
     for pair in pairs:
-        found = []
+        candidate_ranks: list[int] = []
         for query, other in ((pair["a"], pair["b"]), (pair["b"], pair["a"])):
             order = ranked(run[query])
             if other in order:
-                found.append(order.index(other) + 1)
-        ranks.append(min(found) if found else None)
+                candidate_ranks.append(order.index(other) + 1)
+
+        if candidate_ranks:
+            ranks.append(min(candidate_ranks))
+        else:
+            ranks.append(None)
+
     return ranks
 
 
 def zero_false_joins(scores: Sequence[float], same: Sequence[bool]) -> tuple[int, float]:
-    """Return the same pairs scored above every pair labeled two postings, and that threshold."""
-    threshold = max(score for score, label in zip(scores, same, strict=True) if not label)
-    return sum(score > threshold for score, label in zip(scores, same, strict=True) if label), threshold
+    """Return ``(joined_same_count, threshold)`` at the highest negative score (zero false joins)."""
+    negative_scores = [score for score, is_same in zip(scores, same, strict=True) if not is_same]
+    threshold = max(negative_scores)
+    joined_count = sum(
+        score > threshold for score, is_same in zip(scores, same, strict=True) if is_same
+    )
+    return joined_count, threshold
 
 
 def auc(scores: Sequence[float], same: Sequence[bool]) -> float:
-    """Return the chance a pair labeled one posting outscores a pair labeled two, a tie counting half."""
-    positives = [score for score, label in zip(scores, same, strict=True) if label]
-    negatives = [score for score, label in zip(scores, same, strict=True) if not label]
-    wins = sum((p > n) + 0.5 * (p == n) for p in positives for n in negatives)
-    return wins / (len(positives) * len(negatives))
+    """Return exact pairwise ROC-AUC (probability a positive outscores a negative, ties counting 0.5)."""
+    positives = [score for score, is_same in zip(scores, same, strict=True) if is_same]
+    negatives = [score for score, is_same in zip(scores, same, strict=True) if not is_same]
+
+    pair_wins = 0.0
+    for positive in positives:
+        for negative in negatives:
+            if positive > negative:
+                pair_wins += 1.0
+            elif positive == negative:
+                pair_wins += 0.5
+
+    total_pairs = len(positives) * len(negatives)
+    return pair_wins / total_pairs
 
 
-def embed_corpus(bundle: Path, corpus: Sequence[dict], cache: Path) -> np.ndarray:
+def embed_corpus(bundle: Path, corpus: Sequence[dict[str, Any]], cache: Path) -> np.ndarray:
+    """Return cached or freshly computed float32 corpus embeddings keyed by bundle model ID."""
     embedder = Embedder(bundle, CORPUS_THREADS)
-    path = cache / f"{embedder.model}.npz"
+    cache_path = cache / f"{embedder.model}.npz"
     urls = [row["job_url"] for row in corpus]
-    if path.exists():
-        stored = np.load(path)
+
+    if cache_path.exists():
+        stored = np.load(cache_path)
         if stored["urls"].tolist() == urls:
             return stored["vectors"]
+
     vectors = np.array(embedder.embed(corpus), dtype=np.float32)
     cache.mkdir(parents=True, exist_ok=True)
-    np.savez(path, urls=np.array(urls), vectors=vectors)
+    np.savez(cache_path, urls=np.array(urls), vectors=vectors)
     return vectors
 
 
-def search_report(qrels: dict, runs: dict[str, RunScores], queries: Sequence[str]) -> dict:
-    """Score each system on the queries with ranx, with Fisher's p for every pair of systems."""
-    subset = Qrels({query: qrels[query] for query in queries})
-    named = [Run({query: run[query] for query in queries}, name=name) for name, run in runs.items()]
-    result = compare(subset, named, METRICS, stat_test="fisher").to_dict()
-    report: dict = {"queries": len(queries)}
+def search_report(
+    qrels: Mapping[str, Mapping[str, int]],
+    runs: Mapping[str, RunScores],
+    queries: Sequence[str],
+) -> dict[str, Any]:
+    """Evaluate every system on ``queries`` with ``ranx`` and Fisher's randomization test."""
+    subset = Qrels({query: dict(qrels[query]) for query in queries})
+    named_runs = [Run({query: run[query] for query in queries}, name=name) for name, run in runs.items()]
+    comparison = compare(subset, named_runs, METRICS, stat_test="fisher").to_dict()
+
+    report: dict[str, Any] = {"queries": len(queries)}
     for name in runs:
-        report[name] = {"scores": result[name]["scores"], "p": result[name]["comparisons"]}
-    return report
-
-
-def ranked_counts(ranks: Sequence[int | None]) -> dict:
-    return {"pairs": len(ranks), "ranked_first": sum(rank == 1 for rank in ranks),
-            "in_top_10": sum(rank is not None and rank <= 10 for rank in ranks)}
-
-
-def pair_report(runs: dict[str, RunScores], pairs: Sequence[dict], missed: set[int]) -> dict:
-    """Count each system's pairs ranked first and in the top 10, for the same pairs, the missed slice, and the rest."""
-    report: dict = {}
-    for name, run in runs.items():
-        ranks = pair_ranks(run, pairs)
         report[name] = {
-            "same": ranked_counts([rank for rank, pair in zip(ranks, pairs, strict=True) if pair["same"]]),
-            "missed": ranked_counts([ranks[index] for index in sorted(missed)]),
-            "different": ranked_counts([rank for rank, pair in zip(ranks, pairs, strict=True) if not pair["same"]]),
+            "scores": comparison[name]["scores"],
+            "p": comparison[name]["comparisons"],
         }
     return report
 
 
-def join_report(scores: Sequence[float], pairs: Sequence[dict], missed: set[int]) -> dict:
-    same = [pair["same"] for pair in pairs]
+def ranked_counts(ranks: Sequence[int | None]) -> dict[str, int]:
+    """Count total pairs, rank-1 hits, and top-``TOP_PAIR_CUTOFF`` hits."""
+    ranked_first = sum(rank == 1 for rank in ranks)
+    in_top_ten = sum(rank is not None and rank <= TOP_PAIR_CUTOFF for rank in ranks)
+    return {"pairs": len(ranks), "ranked_first": ranked_first, "in_top_10": in_top_ten}
+
+
+def pair_report(
+    runs: Mapping[str, RunScores],
+    pairs: Sequence[Mapping[str, Any]],
+    missed: set[int],
+) -> dict[str, Any]:
+    """Count rank-1 and top-10 hits across same pairs, PostingIndex-missed pairs, and different pairs."""
+    report: dict[str, Any] = {}
+    for name, run in runs.items():
+        ranks = pair_ranks(run, pairs)
+        same_ranks = [rank for rank, pair in zip(ranks, pairs, strict=True) if pair["same"]]
+        missed_ranks = [ranks[index] for index in sorted(missed)]
+        different_ranks = [rank for rank, pair in zip(ranks, pairs, strict=True) if not pair["same"]]
+        report[name] = {
+            "same": ranked_counts(same_ranks),
+            "missed": ranked_counts(missed_ranks),
+            "different": ranked_counts(different_ranks),
+        }
+    return report
+
+
+def join_report(scores: Sequence[float], pairs: Sequence[Mapping[str, Any]], missed: set[int]) -> dict[str, Any]:
+    """Evaluate a scalar pair score as a zero-false-join rule and report ROC-AUC and missed-pair recall."""
+    same = [bool(pair["same"]) for pair in pairs]
     joined, threshold = zero_false_joins(scores, same)
     caught = sum(scores[index] > threshold for index in missed)
-    return {"auc": auc(scores, same), "threshold": threshold, "same_joined": joined, "same_pairs": sum(same),
-            "missed_joined": caught, "missed_pairs": len(missed)}
+    return {
+        "auc": auc(scores, same),
+        "threshold": threshold,
+        "same_joined": joined,
+        "same_pairs": sum(same),
+        "missed_joined": caught,
+        "missed_pairs": len(missed),
+    }
 
 
 def search_seconds(rows: int, dimensions: int) -> float:
-    """Time one brute-force cosine search over rows vectors, the median of five."""
+    """Measure median brute-force cosine top-``POOL`` latency across ``TIMING_TRIALS`` runs."""
     vectors = np.random.default_rng(SEED).standard_normal((rows, dimensions), dtype=np.float32)
     query = vectors[0]
-    timings = []
-    for _ in range(5):
+
+    timings: list[float] = []
+    for _ in range(TIMING_TRIALS):
         started = time.perf_counter()
         np.argpartition(-(vectors @ query), POOL)[:POOL]
         timings.append(time.perf_counter() - started)
+
     return float(np.median(timings))
 
 
 def catalog_rows(database: Path) -> int:
-    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-    count = connection.execute("select count(*) from jobs where length(description) > 0").fetchone()[0]
-    connection.close()
+    """Count non-empty job descriptions in the read-only pipeline SQLite database."""
+    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as connection:
+        count = connection.execute("select count(*) from jobs where length(description) > 0").fetchone()[0]
     return int(count)
 
 
+def cost_report(bundles_dir: Path, results_dir: Path, catalog_size: int) -> dict[str, Any]:
+    """Compute per-model footprint, search latency, and single-pod backfill hours at ``catalog_size``."""
+    cost: dict[str, Any] = {"catalog_rows": catalog_size}
+    for name in [*EMBEDDERS, RERANKER]:
+        bundle = json.loads((bundles_dir / name / "model.json").read_text())
+        parity = json.loads((results_dir / f"retrieval_onnx_{name}.json").read_text())
+        seconds_per_input = float(parity["onnx_seconds_per_row"])
+
+        entry: dict[str, Any] = {
+            "model": bundle["model"],
+            "seconds_per_input": seconds_per_input,
+            "onnx_megabytes": parity["onnx_megabytes"],
+        }
+        if bundle["kind"] == "embedder":
+            dimensions = int(bundle["dimensions"])
+            entry["index_megabytes"] = catalog_size * dimensions * FLOAT32_BYTES / BYTES_PER_MB
+            entry["search_seconds"] = search_seconds(catalog_size, dimensions)
+            entry["backfill_hours_one_pod"] = catalog_size * seconds_per_input / SECONDS_PER_HOUR
+        else:
+            entry["rerank_seconds"] = RERANK_DEPTH * seconds_per_input
+        cost[name] = entry
+
+    return cost
+
+
+def load_all_dataset_rows(dataset_dir: Path) -> list[dict[str, Any]]:
+    """Collect rows across all exported dataset splits for distractor sampling."""
+    rows: list[dict[str, Any]] = []
+    for split in SPLITS:
+        rows.extend(split_rows(dataset_dir, split))
+    return rows
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--pipeline", type=Path, default=Path("../job-search-automation"))
     parser.add_argument("--dataset", type=Path, default=Path("data/dataset"))
     parser.add_argument("--bundles", type=Path, default=Path("models/retrieval"))
@@ -171,71 +257,76 @@ def main(argv: list[str] | None = None) -> int:
     labeled = read_jsonl(evals / "same_posting_postings.jsonl")
     pairs = read_jsonl(evals / "same_posting.jsonl")
     search = read_jsonl(evals / "search_queries.jsonl")
-    joins = {(row["a"], row["b"]) for row in read_jsonl(args.joins)}
-    dataset = [row for split in SPLITS for row in split_rows(args.dataset, split)]
+    existing_joins = {(row["a"], row["b"]) for row in read_jsonl(args.joins)}
+
+    dataset = load_all_dataset_rows(args.dataset)
     corpus = corpus_rows(labeled, dataset, DISTRACTORS, SEED)
     urls = [row["job_url"] for row in corpus]
+    position = {url: index for index, url in enumerate(urls)}
+    by_url = {row["job_url"]: row for row in corpus}
     queries = [row["job_url"] for row in labeled]
 
-    by_url = {row["job_url"]: row for row in corpus}
     texts = {url: f"{by_url[url]['title']} {by_url[url]['description']}" for url in queries}
-    own = {url: url for url in queries}
-    runs: dict[str, RunScores] = {"bm25": bm25_runs(corpus, texts, own)}
+    exclude_self = {url: url for url in queries}
+    runs: dict[str, RunScores] = {"bm25": bm25_runs(corpus, texts, exclude_self)}
     print("bm25 done", flush=True)
+
     vectors: dict[str, np.ndarray] = {}
     for name in EMBEDDERS:
         vectors[name] = embed_corpus(args.bundles / name, corpus, args.cache)
-        position = {url: index for index, url in enumerate(urls)}
         query_vectors = {url: vectors[name][position[url]] for url in queries}
-        runs[name] = dense_runs(vectors[name], urls, query_vectors, own)
+        runs[name] = dense_runs(vectors[name], urls, query_vectors, exclude_self)
         runs[f"rrf {name}"] = rrf(runs["bm25"], runs[name])
         print(f"{name} done", flush=True)
 
     reranker = Reranker(args.bundles / RERANKER, CORPUS_THREADS)
 
-    def score(query: str, candidates: list[str]) -> list[float]:
+    def score_candidates(query: str, candidates: list[str]) -> list[float]:
         return reranker.score(by_url[query], [by_url[url] for url in candidates])
 
     for name in EMBEDDERS:
-        runs[f"rrf {name} + rerank"] = rerank_runs(runs[f"rrf {name}"], score, RERANK_DEPTH)
+        runs[f"rrf {name} + rerank"] = rerank_runs(runs[f"rrf {name}"], score_candidates, RERANK_DEPTH)
         print(f"rerank {name} done", flush=True)
 
     qrels = {row["query"]: row["relevant"] for row in search}
-    hard = [row["query"] for row in search
-            if any(tuple(sorted((row["query"], other))) not in joins for other in row["relevant"])]
-    missed = {index for index, pair in enumerate(pairs)
-              if pair["same"] and tuple(sorted((pair["a"], pair["b"]))) not in joins}
+    hard_queries: list[str] = []
+    for row in search:
+        has_missed_relevant = any(
+            tuple(sorted((row["query"], other))) not in existing_joins for other in row["relevant"]
+        )
+        if has_missed_relevant:
+            hard_queries.append(row["query"])
 
-    joins_report: dict = {}
+    missed_pairs: set[int] = set()
+    for index, pair in enumerate(pairs):
+        if pair["same"] and tuple(sorted((pair["a"], pair["b"]))) not in existing_joins:
+            missed_pairs.add(index)
+
+    joins_report: dict[str, Any] = {}
     for name in EMBEDDERS:
-        position = {url: index for index, url in enumerate(urls)}
         cosines = [float(vectors[name][position[pair["a"]]] @ vectors[name][position[pair["b"]]]) for pair in pairs]
-        joins_report[name] = join_report(cosines, pairs, missed)
-    rerank_scores = [(score(pair["a"], [pair["b"]])[0] + score(pair["b"], [pair["a"]])[0]) / 2 for pair in pairs]
-    joins_report[RERANKER] = join_report(rerank_scores, pairs, missed)
+        joins_report[name] = join_report(cosines, pairs, missed_pairs)
 
-    catalog = catalog_rows(args.pipeline / "data" / "jobs.db")
-    cost: dict = {"catalog_rows": catalog}
-    for name in [*EMBEDDERS, RERANKER]:
-        bundle = json.loads((args.bundles / name / "model.json").read_text())
-        parity = json.loads((args.out.parent / f"retrieval_onnx_{name}.json").read_text())
-        entry = {"model": bundle["model"], "seconds_per_input": parity["onnx_seconds_per_row"],
-                 "onnx_megabytes": parity["onnx_megabytes"]}
-        if bundle["kind"] == "embedder":
-            entry["index_megabytes"] = catalog * bundle["dimensions"] * 4 / 1e6
-            entry["search_seconds"] = search_seconds(catalog, bundle["dimensions"])
-            entry["backfill_hours_one_pod"] = catalog * parity["onnx_seconds_per_row"] / 3600
-        else:
-            entry["rerank_seconds"] = RERANK_DEPTH * parity["onnx_seconds_per_row"]
-        cost[name] = entry
+    rerank_scores: list[float] = []
+    for pair in pairs:
+        forward_score = score_candidates(pair["a"], [pair["b"]])[0]
+        reverse_score = score_candidates(pair["b"], [pair["a"]])[0]
+        rerank_scores.append((forward_score + reverse_score) / 2.0)
+    joins_report[RERANKER] = join_report(rerank_scores, pairs, missed_pairs)
 
+    catalog_size = catalog_rows(args.pipeline / "data" / "jobs.db")
     result = {
         "corpus": {"labeled": len(labeled), "distractors": DISTRACTORS, "seed": SEED},
-        "search": {"all": search_report(qrels, runs, list(qrels)), "missed": search_report(qrels, runs, hard)},
-        "pairs": pair_report(runs, pairs, missed),
+        "search": {
+            "all": search_report(qrels, runs, list(qrels)),
+            "missed": search_report(qrels, runs, hard_queries),
+        },
+        "pairs": pair_report(runs, pairs, missed_pairs),
         "joins": joins_report,
-        "cost": cost,
+        "cost": cost_report(args.bundles, args.out.parent, catalog_size),
     }
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2), flush=True)
     return 0

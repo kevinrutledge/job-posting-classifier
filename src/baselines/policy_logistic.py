@@ -1,16 +1,10 @@
-"""Fit logistic regression on the terms the labeling policy judges, so each term's effect on a full-time label is read.
+"""Fit an interpretable full-time logistic regression model over policy-defined features.
 
-The policy puts a full-time role in reach when its stated floor is five years or fewer and out when it names a senior
-level or requires a graduate degree. The features are those terms read from the text Haiku read: the largest years
-count stated near the word experience, from the same reader the floor CheckList uses, a flag for a posting stating none,
-the title rule's level read, senior words and new-grad words in the body, and graduate-degree words. The floor's
-in-reach rate on train is flat to five years and falls at six, so a linear term misfits it, and cutting it into bins
-costs predictive performance (Collins et al. 2016), so it enters as a cubic B-spline with knots at the
-quantiles of the floors train states. The fit is left unconstrained, since a constrained fit passes a monotonicity check
-by construction. Each rise in the fitted floor curve, from a local minimum to the next local maximum, is refit on
-bootstrap draws of train's duplicate groups, and the floor passes when no rise's 95 percent interval sits above zero, so
-a wiggle the data does not support is not read as the model rewarding more years. The run records the curve, each rise's
-interval, each flag's odds ratio, and the metrics on the full-time rows and the hard rows at the F1-best dev threshold.
+Extracts the stated experience floor (encoded as an unconstrained cubic B-spline
+with quantile knots) and five binary policy flags, checks floor monotonicity via
+group-bootstrapped rise intervals, and writes the joblib model plus a JSON
+report of curves, odds ratios, and full-time metrics. Leaves out internship rows
+and open-vocabulary text features.
 """
 
 from __future__ import annotations
@@ -22,6 +16,7 @@ import sys
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import joblib
 import numpy as np
@@ -35,173 +30,272 @@ from encoder.floor_check import stated_floors
 from evaluate.metrics import best_threshold, binary_metrics, calibration_error, ranking_metrics
 from evaluate.report import Row, hand_rows, read_jsonl, split_rows
 
-__all__ = ["main", "policy_features", "fit", "floor_curve", "rises", "rise_intervals", "FLAGS", "CAP"]
+__all__ = [
+    "CAP",
+    "FLAGS",
+    "fit",
+    "floor_curve",
+    "main",
+    "policy_features",
+    "probabilities",
+    "rise_intervals",
+    "rises",
+]
 
+# Matches the description character window Haiku receives when labeling postings.
 MAX_DESCRIPTION = 6000
 LANE = "full_time"
-# floors from 12 to 15 are few in train, so they share the spline's last knot
+# Floors from 12 to 15 are sparse in train, so values above CAP share the last spline knot.
 CAP = 12
 KNOTS = 5
+SPLINE_DEGREE = 3
 C = 1.0
+MAX_ITER = 5000
 SEED = 0
 RESAMPLES = 1000
 CALIBRATION_BINS = 15
+INTERVAL_PERCENTILES = (2.5, 97.5)
+EVAL_SPLITS = ("dev", "test", "temporal_test")
+MANIFEST_KEYS = ("database", "database_sha256", "cutoff", "files", "code")
 FLAGS = ("no_floor", "title_level", "body_senior", "graduate_degree", "new_grad")
-# the lower-level words the pipeline's label page marks, plurals included, which the title rule's pattern leaves out
-NEW_GRAD = re.compile(r"\b(?:new[- ]grads?|new graduates?|recent graduates?|university graduates?|early[- ]career|"
-                      r"entry[- ]level|campus hires?)\b", flags=re.IGNORECASE)
+
+# Matches the lower-level terms highlighted in the pipeline's labeling UI, including plurals.
+NEW_GRAD = re.compile(
+    r"\b(?:new[- ]grads?|new graduates?|recent graduates?|university graduates?|early[- ]career|"
+    r"entry[- ]level|campus hires?)\b",
+    flags=re.IGNORECASE,
+)
 GRADUATE = re.compile(r"(?i:\bmaster['\u2019]?s\b|\bph\.?\s?d\b|\bdoctorate\b)|\bMS\b")
 
 
 def policy_features(row: Row) -> list[float]:
-    """Return the floor, capped, then each flag in FLAGS order."""
-    text = row["description"][:MAX_DESCRIPTION]
-    floors = stated_floors(text)
-    floor = min(max(floors), CAP) if floors else 0
-    new_grad = NEW_GRAD.search(row["title"]) is not None or NEW_GRAD.search(text) is not None
-    flags = (not floors, names_level(row["title"]), SENIOR.search(text) is not None,
-             GRADUATE.search(text) is not None, new_grad)
-    return [float(floor), *(float(flag) for flag in flags)]
+    """Return ``[capped_floor, *flag_values]`` ordered by ``FLAGS``."""
+    title = row["title"]
+    description = row["description"][:MAX_DESCRIPTION]
+    floors = stated_floors(description)
+    if floors:
+        capped_floor = min(max(floors), CAP)
+    else:
+        capped_floor = 0
+
+    no_floor = not floors
+    title_level = names_level(title)
+    body_senior = SENIOR.search(description) is not None
+    graduate_degree = GRADUATE.search(description) is not None
+    title_has_new_grad = NEW_GRAD.search(title) is not None
+    body_has_new_grad = NEW_GRAD.search(description) is not None
+    new_grad = title_has_new_grad or body_has_new_grad
+
+    flag_values = (no_floor, title_level, body_senior, graduate_degree, new_grad)
+    return [float(capped_floor), *(float(flag) for flag in flag_values)]
 
 
 def matrix(rows: Sequence[Row]) -> np.ndarray:
+    """Build the ``(n_rows, 1 + len(FLAGS))`` numeric feature matrix for ``rows``."""
     return np.array([policy_features(row) for row in rows])
 
 
 def knots_of(features: np.ndarray) -> np.ndarray:
-    """Return knots at the quantiles of the floors the rows state, as the column SplineTransformer takes."""
-    stated = features[features[:, 1] == 0, 0]
-    return np.unique(np.quantile(stated, np.linspace(0, 1, KNOTS))).reshape(-1, 1)
+    """Return unique quantile knots over rows that state a floor, shaped ``(n_knots, 1)``."""
+    stated_mask = features[:, 1] == 0
+    stated_floors_column = features[stated_mask, 0]
+    quantile_levels = np.linspace(0, 1, KNOTS)
+    quantiles = np.quantile(stated_floors_column, quantile_levels)
+    return np.unique(quantiles).reshape(-1, 1)
 
 
 def fit_features(features: np.ndarray, labels: np.ndarray, knots: np.ndarray) -> Pipeline:
-    columns = ColumnTransformer([
-        ("floor", SplineTransformer(knots=knots, degree=3, extrapolation="linear"), [0]),
-        ("flags", "passthrough", list(range(1, 1 + len(FLAGS)))),
-    ])
-    model = make_pipeline(columns, LogisticRegression(C=C, max_iter=5000, random_state=SEED))
-    return model.fit(features, labels)
+    """Fit the spline + passthrough flags logistic regression pipeline on precomputed arrays."""
+    # Keep the spline unconstrained so monotonicity is tested empirically rather than enforced by construction.
+    floor_spline = SplineTransformer(knots=knots, degree=SPLINE_DEGREE, extrapolation="linear")
+    flag_indices = list(range(1, 1 + len(FLAGS)))
+    columns = ColumnTransformer([("floor", floor_spline, [0]), ("flags", "passthrough", flag_indices)])
+    classifier = LogisticRegression(C=C, max_iter=MAX_ITER, random_state=SEED)
+    return make_pipeline(columns, classifier).fit(features, labels)
 
 
 def fit(rows: Sequence[Row]) -> Pipeline:
-    features = matrix(rows)
-    return fit_features(features, np.array([bool(row["label"]) for row in rows]), knots_of(features))
+    """Extract policy features from ``rows`` and fit the logistic regression pipeline."""
+    feature_matrix = matrix(rows)
+    labels = np.array([bool(row["label"]) for row in rows])
+    knots = knots_of(feature_matrix)
+    return fit_features(feature_matrix, labels, knots)
 
 
 def probabilities(model: Pipeline, rows: Sequence[Row]) -> np.ndarray:
+    """Return predicted positive-class probabilities for ``rows``."""
     return model.predict_proba(matrix(rows))[:, 1]
 
 
 def floor_curve(model: Pipeline) -> list[float]:
-    """Return the floor term's log-odds at each floor from 0 to CAP, relative to a floor of 0."""
+    """Return the spline log-odds contribution at integer floors ``0..CAP``, shifted to ``0`` at floor 0."""
     spline = model[0].named_transformers_["floor"]
-    weights = model[-1].coef_[0][:spline.n_features_out_]
-    terms = spline.transform(np.arange(CAP + 1, dtype=float).reshape(-1, 1)) @ weights
-    return (terms - terms[0]).tolist()
+    spline_weights = model[-1].coef_[0][: spline.n_features_out_]
+    floor_grid = np.arange(CAP + 1, dtype=float).reshape(-1, 1)
+    log_odds = spline.transform(floor_grid) @ spline_weights
+    return (log_odds - log_odds[0]).tolist()
 
 
 def rises(curve: Sequence[float]) -> list[tuple[int, int]]:
-    """Return each run where the curve rises, from its local minimum to the next local maximum."""
-    found = []
+    """Return ``(start, end)`` pairs for each strictly increasing run in ``curve``."""
+    found: list[tuple[int, int]] = []
     floor = 0
     while floor < len(curve) - 1:
         if curve[floor + 1] <= curve[floor]:
             floor += 1
             continue
+
         start = floor
         while floor < len(curve) - 1 and curve[floor + 1] > curve[floor]:
             floor += 1
         found.append((start, floor))
+
     return found
 
 
-def rise_intervals(features: np.ndarray, labels: np.ndarray, groups: Sequence[int], knots: np.ndarray,
-                   runs: Sequence[tuple[int, int]], resamples: int = RESAMPLES) -> list[dict]:
-    """Refit on bootstrap draws of the duplicate groups and return each run's rise with its 95 percent interval."""
-    members: dict[int, list[int]] = defaultdict(list)
-    for index, group in enumerate(groups):
-        members[group].append(index)
-    keys = sorted(members)
-    draws = np.random.default_rng(SEED).integers(0, len(keys), size=(resamples, len(keys)))
-    curves = []
+def rise_intervals(
+    features: np.ndarray,
+    labels: np.ndarray,
+    groups: Sequence[int],
+    knots: np.ndarray,
+    runs: Sequence[tuple[int, int]],
+    resamples: int = RESAMPLES,
+) -> list[dict[str, Any]]:
+    """Refit on group-bootstrap draws and return median and 95% intervals for each rise in ``runs``."""
+    members_by_group: dict[int, list[int]] = defaultdict(list)
+    for row_index, group_id in enumerate(groups):
+        members_by_group[group_id].append(row_index)
+
+    group_keys = sorted(members_by_group)
+    group_count = len(group_keys)
+    rng = np.random.default_rng(SEED)
+    draws = rng.integers(0, group_count, size=(resamples, group_count))
+
+    curves: list[list[float]] = []
     for draw in draws:
-        rows = np.concatenate([members[keys[i]] for i in draw])
-        curves.append(floor_curve(fit_features(features[rows], labels[rows], knots)))
-    sampled = np.array(curves)
-    intervals = []
+        selected_groups = [members_by_group[group_keys[group_position]] for group_position in draw]
+        sampled_indices = np.concatenate(selected_groups)
+        refit = fit_features(features[sampled_indices], labels[sampled_indices], knots)
+        curves.append(floor_curve(refit))
+
+    sampled_curves = np.array(curves)
+    intervals: list[dict[str, Any]] = []
     for start, end in runs:
-        rise = sampled[:, end] - sampled[:, start]
-        low, high = np.percentile(rise, [2.5, 97.5])
-        intervals.append({"from": start, "to": end, "median": float(np.median(rise)), "low": float(low),
-                          "high": float(high)})
+        rise_deltas = sampled_curves[:, end] - sampled_curves[:, start]
+        low, high = np.percentile(rise_deltas, INTERVAL_PERCENTILES)
+        intervals.append(
+            {
+                "from": start,
+                "to": end,
+                "median": float(np.median(rise_deltas)),
+                "low": float(low),
+                "high": float(high),
+            }
+        )
     return intervals
 
 
-def scored(labels: list[bool], probs: np.ndarray, threshold: float) -> dict:
-    return {**vars(binary_metrics(labels, (probs >= threshold).tolist())),
-            **vars(ranking_metrics(labels, probs.tolist()))}
+def scored(labels: list[bool], predicted_probabilities: np.ndarray, threshold: float) -> dict[str, Any]:
+    """Combine binary metrics at ``threshold`` with ranking metrics for a scored row subset."""
+    predictions = (predicted_probabilities >= threshold).tolist()
+    binary = binary_metrics(labels, predictions)
+    ranking = ranking_metrics(labels, predicted_probabilities.tolist())
+    return {**vars(binary), **vars(ranking)}
+
+
+def print_summary(run: dict[str, Any]) -> None:
+    """Print knots, floor curve, rise intervals, odds ratios, and subset metrics to stdout."""
+    print(
+        f"knots {run['knots']}, threshold {run['threshold']:.3f}, "
+        f"dev calibration error {run['dev_calibration_error']:.4f}"
+    )
+
+    curve_summary = " ".join(f"{floor}:{value:+.2f}" for floor, value in enumerate(run["floor_curve"]))
+    print(f"floor log-odds from 0: {curve_summary}")
+
+    for interval in run["floor_rises"]:
+        print(
+            f"rise {interval['from']} to {interval['to']}: {interval['median']:+.2f} "
+            f"[{interval['low']:+.2f}, {interval['high']:+.2f}]"
+        )
+    print(f"floor passes: {run['floor_passes']}")
+
+    odds_summary = " ".join(f"{flag} {ratio:.2f}" for flag, ratio in run["odds_ratios"].items())
+    print(f"odds ratios: {odds_summary}")
+
+    for subset_name, metrics in run["results"].items():
+        print(
+            f"{subset_name:<28} n {metrics['rows']:>5}  P {metrics['precision']:.3f}  R {metrics['recall']:.3f}  "
+            f"F1 {metrics['f1']:.3f}  ROC {metrics['roc_auc']:.3f}  PR {metrics['pr_auc']:.3f}"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    """CLI entrypoint for fitting, checking, saving, and reporting the policy logistic model."""
+    summary = (__doc__ or "").splitlines()[0]
+    parser = argparse.ArgumentParser(description=summary)
     parser.add_argument("--dataset", type=Path, default=Path("data/datasets/jobs-2026-11-22"))
     parser.add_argument("--evals", type=Path, default=Path("../job-search-automation/evals"))
     parser.add_argument("--model", type=Path, default=Path("models/policy_logistic.joblib"))
     parser.add_argument("--out", type=Path, default=Path("data/results/policy_logistic.json"))
     args = parser.parse_args(argv)
 
-    train = [row for row in split_rows(args.dataset, "train") if row["lane"] == LANE]
-    train_groups = [record["group"] for record in read_jsonl(args.dataset / "train.jsonl") if record["lane"] == LANE]
-    dev = [row for row in split_rows(args.dataset, "dev") if row["lane"] == LANE]
-    model = fit(train)
-    dev_labels = [bool(row["label"]) for row in dev]
-    dev_probs = probabilities(model, dev)
-    threshold = best_threshold(dev_labels, dev_probs)
-    curve = floor_curve(model)
-    train_features = matrix(train)
-    intervals = rise_intervals(train_features, np.array([bool(row["label"]) for row in train]), train_groups,
-                               knots_of(train_features), rises(curve))
-    flag_weights = model[-1].coef_[0][-len(FLAGS):]
+    train_rows = [row for row in split_rows(args.dataset, "train") if row["lane"] == LANE]
+    train_records = read_jsonl(args.dataset / "train.jsonl")
+    train_groups = [record["group"] for record in train_records if record["lane"] == LANE]
+    dev_rows = [row for row in split_rows(args.dataset, "dev") if row["lane"] == LANE]
 
-    results = {}
-    for split in ("dev", "test", "temporal_test"):
-        rows = [row for row in split_rows(args.dataset, split) if row["lane"] == LANE]
-        hard = [row for row in rows if not names_level(row["title"])]
-        for name, subset in (("full_time", rows), ("full_time_hard", hard)):
-            results[f"{split}/{name}"] = scored([bool(row["label"]) for row in subset], probabilities(model, subset),
-                                                threshold)
+    model = fit(train_rows)
+    dev_labels = [bool(row["label"]) for row in dev_rows]
+    dev_probabilities = probabilities(model, dev_rows)
+    threshold = best_threshold(dev_labels, dev_probabilities)
+
+    curve = floor_curve(model)
+    train_features = matrix(train_rows)
+    train_labels = np.array([bool(row["label"]) for row in train_rows])
+    knots = knots_of(train_features)
+    intervals = rise_intervals(train_features, train_labels, train_groups, knots, rises(curve))
+    flag_weights = model[-1].coef_[0][-len(FLAGS) :]
+
+    results: dict[str, dict[str, Any]] = {}
+    for split_name in EVAL_SPLITS:
+        full_time_rows = [row for row in split_rows(args.dataset, split_name) if row["lane"] == LANE]
+        hard_rows = [row for row in full_time_rows if not names_level(row["title"])]
+        for subset_label, subset in (("full_time", full_time_rows), ("full_time_hard", hard_rows)):
+            subset_labels = [bool(row["label"]) for row in subset]
+            subset_probabilities = probabilities(model, subset)
+            results[f"{split_name}/{subset_label}"] = scored(subset_labels, subset_probabilities, threshold)
+
     hand = hand_rows(args.evals, "full_time.jsonl", LANE)
-    results["hand/full_time"] = scored([bool(row["label"]) for row in hand], probabilities(model, hand), threshold)
+    hand_labels = [bool(row["label"]) for row in hand]
+    results["hand/full_time"] = scored(hand_labels, probabilities(model, hand), threshold)
 
     manifest = json.loads((args.dataset / "manifest.json").read_text())
-    run: dict = {
+    dataset_metadata = {key: manifest.get(key) for key in MANIFEST_KEYS}
+    dev_calibration_error = calibration_error(dev_probabilities.tolist(), dev_labels, CALIBRATION_BINS)
+    floor_passes = all(interval["low"] <= 0 for interval in intervals)
+    odds_ratios = {flag: float(np.exp(weight)) for flag, weight in zip(FLAGS, flag_weights, strict=True)}
+
+    run: dict[str, Any] = {
         "seed": SEED,
-        "dataset": {key: manifest.get(key) for key in ("database", "database_sha256", "cutoff", "files", "code")},
+        "dataset": dataset_metadata,
         "c": C,
-        "knots": knots_of(train_features).ravel().tolist(),
+        "knots": knots.ravel().tolist(),
         "threshold": threshold,
-        "dev_calibration_error": calibration_error(dev_probs.tolist(), dev_labels, CALIBRATION_BINS),
+        "dev_calibration_error": dev_calibration_error,
         "floor_curve": curve,
         "resamples": RESAMPLES,
         "floor_rises": intervals,
-        "floor_passes": all(interval["low"] <= 0 for interval in intervals),
-        "odds_ratios": {flag: float(np.exp(weight)) for flag, weight in zip(FLAGS, flag_weights, strict=True)},
+        "floor_passes": floor_passes,
+        "odds_ratios": odds_ratios,
         "results": results,
     }
     args.model.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(model, args.model)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(run, indent=2) + "\n")
-    print(f"knots {run['knots']}, threshold {threshold:.3f}, dev calibration error {run['dev_calibration_error']:.4f}")
-    print("floor log-odds from 0: " + " ".join(f"{floor}:{value:+.2f}" for floor, value in enumerate(curve)))
-    for interval in intervals:
-        print(f"rise {interval['from']} to {interval['to']}: {interval['median']:+.2f} "
-              f"[{interval['low']:+.2f}, {interval['high']:+.2f}]")
-    print(f"floor passes: {run['floor_passes']}")
-    print("odds ratios: " + " ".join(f"{flag} {ratio:.2f}" for flag, ratio in run["odds_ratios"].items()))
-    for name, metrics in results.items():
-        print(f"{name:<28} n {metrics['rows']:>5}  P {metrics['precision']:.3f}  R {metrics['recall']:.3f}  "
-              f"F1 {metrics['f1']:.3f}  ROC {metrics['roc_auc']:.3f}  PR {metrics['pr_auc']:.3f}")
+
+    print_summary(run)
     return 0
 
 

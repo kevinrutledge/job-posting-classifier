@@ -1,18 +1,18 @@
-"""The chat the LoRA model reads and the answer it writes, shared by the training data, the zero-shot score, and the
-tuned model's score.
+"""Define the Qwen3-1.7B chat prompt, target JSON answer, and response parser.
 
-The prompt is one fixed instruction above the encoder's input text, so the model reads what the encoder reads, the lane
-prefix, the title, and the first 6,000 characters of the description, and learns the policy from the labels the way the
-encoder does. The answer is the two fields the dataset carries, `is_entry_level` and `years_floor`, as compact JSON.
+Shared by LoRA chat dataset generation, zero-shot scoring, and tuned-model
+scoring so every run formats postings identically to the encoder input.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
+from typing import Any
 
 from encoder.text import model_text
 
-__all__ = ["MODEL", "REVISION", "INSTRUCTION", "prompt", "answer", "messages", "parse_answer"]
+__all__ = ["INSTRUCTION", "MODEL", "REVISION", "answer", "messages", "parse_answer", "prompt"]
 
 MODEL = "mlx-community/Qwen3-1.7B-4bit"
 REVISION = "3b1b1768f8f8cf8351c712464f906e86c2b8269e"
@@ -23,30 +23,36 @@ INSTRUCTION = (
 )
 
 
-def prompt(row: dict) -> str:
+def prompt(row: Mapping[str, Any]) -> str:
+    """Return the fixed instruction followed by the encoder's posting text."""
     return f"{INSTRUCTION}\n\n{model_text(row)}"
 
 
-def answer(row: dict) -> str:
+def answer(row: Mapping[str, Any]) -> str:
+    """Serialize ``row``'s binary verdict and years floor as compact JSON."""
     return json.dumps({"is_entry_level": row["is_entry_level"], "years_floor": row["years_floor"]})
 
 
-def messages(row: dict) -> list[dict]:
-    """Return the training chat for a dataset row, the prompt and its labeled answer."""
-    return [{"role": "user", "content": prompt(row)}, {"role": "assistant", "content": answer(row)}]
+def messages(row: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Return the two-turn user/assistant training chat for ``row``."""
+    return [
+        {"role": "user", "content": prompt(row)},
+        {"role": "assistant", "content": answer(row)},
+    ]
 
 
 def parse_answer(text: str) -> tuple[bool, int | None] | None:
-    """Return the verdict and the floor from the first JSON object in a generated answer, or None when it has none of
-    the answer's shape. A zero-shot model often fences its JSON or writes a sentence around it, so the object is read
-    wherever it sits, and every model is scored on the answer rather than its formatting.
+    """Extract ``(is_entry_level, years_floor)`` from the first JSON object in ``text``, or ``None``.
+
+    Zero-shot responses often wrap JSON in markdown fences or prose, so parsing
+    searches for the first ``{...}`` block rather than requiring a bare object.
     """
     start = text.find("{")
     end = text.find("}", start)
     if start == -1 or end == -1:
         return None
     try:
-        data = json.loads(text[start:end + 1])
+        data = json.loads(text[start : end + 1])
     except json.JSONDecodeError:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("is_entry_level"), bool):
