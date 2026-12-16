@@ -1,18 +1,18 @@
-"""The ONNX classifier the serving image runs, with the cascade rule that decides which reads it answers.
+"""ONNX Runtime seniority classifier and calibrated confidence-cascade decision logic.
 
-A bundle directory has model.onnx, tokenizer.json, and serving.json, which carries the temperature and, for each lane
-the cascade answers, the low and high thresholds. A posting in a lane serving.json names no thresholds for is deferred
-without running the model, as an internship is, since the internship lane stays on Haiku. The model runs one posting
-at a time: on two CPU threads, batch 1 ran at 0.71 seconds a posting with a 0.89 GiB peak, and batch 8 at 1.19
-seconds with a 3.36 GiB peak, since padding a batch to its longest row adds attention work.
+Bundle creation lives in ``serve.bundle`` and HTTP routing lives in ``serve.app``;
+this module loads ``model.onnx``, ``tokenizer.json``, and ``serving.json`` and
+decides ``in_reach``, ``out_of_reach``, or ``defer`` per posting.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import onnxruntime as ort
@@ -20,8 +20,9 @@ from tokenizers import Tokenizer
 
 from encoder.text import MAX_LENGTH, model_text
 
-__all__ = ["Classifier", "Decision", "serving_tokenizer", "decide", "BATCH"]
+__all__ = ["BATCH", "Classifier", "Decision", "decide", "serving_tokenizer"]
 
+# Batch 1 ran faster per posting and at a quarter of batch 8's memory on 2 CPU threads because padding adds attention work.
 BATCH = 1
 
 
@@ -33,7 +34,7 @@ class Decision:
 
 
 def serving_tokenizer(path: Path) -> Tokenizer:
-    """Load tokenizer.json, truncating at the training length and padding a batch to its longest row."""
+    """Load ``tokenizer.json`` configured to truncate at ``MAX_LENGTH`` and pad with ``[PAD]``."""
     tokenizer = Tokenizer.from_file(str(path))
     tokenizer.enable_truncation(max_length=MAX_LENGTH)
     tokenizer.enable_padding(pad_id=tokenizer.token_to_id("[PAD]"), pad_token="[PAD]")
@@ -41,6 +42,7 @@ def serving_tokenizer(path: Path) -> Tokenizer:
 
 
 def decide(probability: float, low: float, high: float) -> str:
+    """Map a calibrated probability against cascade bounds to ``in_reach``, ``out_of_reach``, or ``defer``."""
     if probability >= high:
         return "in_reach"
     if probability <= low:
@@ -48,43 +50,58 @@ def decide(probability: float, low: float, high: float) -> str:
     return "defer"
 
 
+def scaled_probability(margin: float, temperature: float) -> float:
+    return 1.0 / (1.0 + math.exp(-margin / temperature))
+
+
 class Classifier:
     def __init__(self, bundle: Path, threads: int) -> None:
-        self.config = json.loads((bundle / "serving.json").read_text())
+        self.config: dict[str, Any] = json.loads((bundle / "serving.json").read_text())
         self.tokenizer = serving_tokenizer(bundle / "tokenizer.json")
         options = ort.SessionOptions()
         options.intra_op_num_threads = threads
-        self.session = ort.InferenceSession(str(bundle / "model.onnx"), options, providers=["CPUExecutionProvider"])
+        self.session = ort.InferenceSession(
+            str(bundle / "model.onnx"),
+            options,
+            providers=["CPUExecutionProvider"],
+        )
 
     @property
-    def version(self) -> dict:
-        """Return the model id and the labels it learned from, the fingerprints and the split cutoff."""
+    def version(self) -> dict[str, Any]:
+        """Return the model hash, label fingerprints, split cutoff, and cascade error target."""
         return {key: self.config[key] for key in ("model", "fingerprints", "cutoff", "target_error")}
 
     def margins(self, texts: Sequence[str]) -> list[float]:
-        """Return the logit margin, in reach minus out of reach, of each text."""
+        """Return the positive-minus-negative logit margin for each text."""
         margins: list[float] = []
         for start in range(0, len(texts), BATCH):
-            encodings = self.tokenizer.encode_batch(list(texts[start:start + BATCH]))
-            input_ids = np.array([encoding.ids for encoding in encodings], dtype=np.int64)
-            attention_mask = np.array([encoding.attention_mask for encoding in encodings], dtype=np.int64)
-            logits = self.session.run(["logits"], {"input_ids": input_ids, "attention_mask": attention_mask})[0]
+            batch_texts = list(texts[start : start + BATCH])
+            encodings = self.tokenizer.encode_batch(batch_texts)
+            inputs = {
+                "input_ids": np.array([enc.ids for enc in encodings], dtype=np.int64),
+                "attention_mask": np.array([enc.attention_mask for enc in encodings], dtype=np.int64),
+            }
+            logits = self.session.run(["logits"], inputs)[0]
             margins.extend((logits[:, 1] - logits[:, 0]).tolist())
         return margins
 
-    def classify(self, postings: Sequence[dict]) -> list[Decision]:
-        """Answer each posting in a cascaded lane from its probability, and defer the rest."""
-        lanes = self.config["lanes"]
-        scored = [posting for posting in postings if posting["lane"] in lanes]
-        margins = self.margins([model_text(posting) for posting in scored])
-        temperature = self.config["temperature"]
-        probabilities = iter([float(1 / (1 + np.exp(-margin / temperature))) for margin in margins])
-        decisions = []
+    def classify(self, postings: Sequence[dict[str, Any]]) -> list[Decision]:
+        """Classify postings in cascaded lanes and defer all other lanes without invoking ONNX."""
+        lanes: dict[str, dict[str, float]] = self.config["lanes"]
+        temperature = float(self.config["temperature"])
+
+        scored_postings = [posting for posting in postings if posting["lane"] in lanes]
+        scored_margins = self.margins([model_text(posting) for posting in scored_postings])
+        probability_iter = iter(scaled_probability(margin, temperature) for margin in scored_margins)
+
+        decisions: list[Decision] = []
         for posting in postings:
-            if posting["lane"] not in lanes:
-                decisions.append(Decision(posting["job_url"], "defer", None))
+            lane = posting["lane"]
+            if lane not in lanes:
+                decisions.append(Decision(job_url=posting["job_url"], decision="defer", probability=None))
                 continue
-            probability = next(probabilities)
-            low, high = lanes[posting["lane"]]["low"], lanes[posting["lane"]]["high"]
-            decisions.append(Decision(posting["job_url"], decide(probability, low, high), probability))
+            probability = next(probability_iter)
+            lane_bounds = lanes[lane]
+            verdict = decide(probability, lane_bounds["low"], lane_bounds["high"])
+            decisions.append(Decision(job_url=posting["job_url"], decision=verdict, probability=probability))
         return decisions
