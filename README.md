@@ -6,7 +6,7 @@ Seniority classification and retrieval pipeline for software engineering job pos
 
 ## 1. The Problem (Whiteboard First)
 
-Job titles alone are unreliable seniority filters because employers routinely pair plain titles ("Software Engineer") with high experience floors or graduate-degree gates buried inside the posting body. A production classifier also has to hold its accuracy on postings published months later without carrying gigabytes of PyTorch inside the serving container.
+Job titles alone are unreliable seniority filters because employers routinely pair plain titles ("Software Engineer") with high experience floors or graduate-degree gates buried inside the posting body. A production classifier also has to keep its accuracy on postings published months later without carrying gigabytes of PyTorch inside the serving container.
 
 ```mermaid
 flowchart LR
@@ -32,20 +32,20 @@ Before fine-tuning a neural encoder, three simpler baselines establish what each
 
 ![Classifier F1 benchmark and B-spline monotonicity audit](docs/figures/benchmark-and-monotonicity.svg)
 
-Measured on hard full-time rows where title rules stay at base-rate precision (286 held-out test rows, 1,968 future temporal rows; full intervals in [docs/experiments.md](docs/experiments.md)):
+Measured on hard full-time rows where title rules stay at base-rate precision (286 held-out test rows and 1,968 future temporal rows, with full intervals in [docs/experiments.md](docs/experiments.md)):
 
 | Model or Probe | Measured Result | What It Means |
 | --- | ---: | --- |
-| Served ONNX encoder bundle | **0.955** test / **0.950** temporal F1 | Beats TF-IDF by `+0.064` / `+0.062` F1 (McNemar `p < 1e-6`), losing only `0.005` F1 under temporal shift |
-| B-spline policy logistic | **0.901** test / **0.917** temporal F1 | Drops `-1.23` log-odds from 5 to 6 years; odds ratios `0.20x` (senior), `0.40x` (MS/PhD), `4.06x` (new-grad) |
-| 9 to 12 year monotonicity probe | **+0.87** log-odds uptick | Caught 2 of 35 postings stating 11-15 years that the teacher LLM mislabeled positive |
-| Rehearsed Kubernetes rollback | **~5 seconds** | Rollback and roll-forward both answered `/version` within ~5 seconds on a zero-PyTorch ONNX image |
+| Served ONNX encoder bundle | **0.955** test / **0.950** temporal F1 | Beats TF-IDF by `+0.064` / `+0.062` F1 (McNemar `p < 10⁻⁶`), losing only `0.005` F1 under temporal shift |
+| B-spline policy logistic | **0.901** test / **0.917** temporal F1 | Drops `-1.23` log-odds from 5 to 6 years, with odds ratios `0.20×` (senior), `0.40×` (MS/PhD), and `4.06×` (new-grad) |
+| 9 to 12 year monotonicity probe | **+0.87** log-odds uptick | Caught 2 of 35 postings stating 11–15 years that the teacher LLM mislabeled positive |
+| Rehearsed Kubernetes rollback | **~5 seconds** | Rollback and roll-forward both answered `/version` within ~5 seconds on an ONNX image with no PyTorch |
 
 ---
 
 ## 4. Expound & Collaborate (Failure Modes & Where to Zoom In)
 
-- **Silent tail mislabels caught by shape:** Aggregate `0.955` F1 hid two mislabeled 11-15 year postings in the sparse upper tail; plotting the 1,000-draw bootstrap B-spline exposed the `+0.87` monotonicity break immediately ([src/baselines/policy_logistic.py](src/baselines/policy_logistic.py)).
+- **Silent tail mislabels caught by shape:** Aggregate `0.955` F1 hid two mislabeled 11–15 year postings in the sparse upper tail. Plotting the 1,000-draw bootstrap B-spline exposed the `+0.87` monotonicity break immediately ([src/baselines/policy_logistic.py](src/baselines/policy_logistic.py)).
 - **Checkpoint resume loss spike:** MLX Adam saves no optimizer state, so resuming LoRA fine-tuning at batch 1,400 with full learning rate spiked dev loss from `0.0150` to `0.0616` until resume warmup was added ([docs/experiments.md](docs/experiments.md)).
 - **Zoom in together:**
   - Interactive benchmark and B-spline slider: [krutledge.com/apps/job-posting-classifier/](https://krutledge.com/apps/job-posting-classifier/)
