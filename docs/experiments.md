@@ -6,10 +6,10 @@ Every empirical measurement below traces to `data/results/` or a committed manif
 
 Measured on the five-year served bundle (`jobs-2026-11-03` split):
 
-- **102 templated postings** (three titles x three phrasings at floors 0-10, plus three stating none): the cascade made zero wrong decisions. Every floor <= 5 read in reach at the F1 threshold, and every floor >= 6 was deferred or answered out of reach (12 of 45 read in reach at the F1 threshold alone and were left to Haiku by the cascade).
+- **102 templated postings** (three titles × three phrasings at floors 0–10, plus three stating none): the cascade made zero wrong decisions. Every floor ≤ 5 read in reach at the F1 threshold, and every floor ≥ 6 was deferred or answered out of reach (12 of 45 read in reach at the F1 threshold alone and were left to Haiku by the cascade).
 - **682 full-time temporal test postings** stating a floor beside "experience": raising each stated floor by five years lowered the margin by a median of 0.46, raised it on 209 postings, and moved 12 cascade decisions toward in reach, showing average rather than monotonic floor sensitivity.
 
-After `ENTRY_FLOOR` narrowed to one year, `encoder.floor_check` expects floors <= 1 year in reach, so the five-year served bundle fails it until replaced.
+After `ENTRY_FLOOR` narrowed to one year, `encoder.floor_check` expects floors ≤ 1 year in reach, so the five-year served bundle fails it until replaced.
 
 ## Three-Model Comparison (`evaluate.compare_models`, `jobs-2026-11-22`)
 
@@ -28,8 +28,8 @@ Fits logistic regression on a cubic B-spline years floor (lower end of ranges, s
 - **Hard-row F1:** **0.901** test (level with TF-IDF logistic, McNemar `p = 0.57`) and **0.917** temporal (`+0.028` over TF-IDF logistic, `-0.054` test and `-0.033` temporal relative to the served bundle).
 - **Effects:** The curve drops 1.23 log-odds from 5 to 6 years, and the body-term odds ratios are 0.20 (senior words), 0.40 (graduate-degree words), and 4.06 (new-grad words).
 - **Monotonicity check** (1,000 duplicate-group bootstrap draws): failed two rises:
-  - 9 -> 12 years: `+0.87` `[0.30, 1.57]`, driven by 2 of 35 postings stating 11-15 years that Haiku mislabeled in reach (vs 0 of 40 at 10 years).
-  - 0 -> 2 years: `+0.44` `[0.07, 0.82]` against a 34-posting reference containing out-of-reach new-grad postings that require a master's or PhD (a non-additive interaction confirmed by a one-hot fit).
+  - 9 → 12 years: `+0.87` `[0.30, 1.57]`, driven by 2 of 35 postings stating 11–15 years that Haiku mislabeled in reach (vs 0 of 40 at 10 years).
+  - 0 → 2 years: `+0.44` `[0.07, 0.82]` against a 34-posting reference containing new-grad postings outside the target floor that require a master's or PhD (a non-additive interaction confirmed by a one-hot fit).
 
 ## Infrastructure and Training Notes
 
