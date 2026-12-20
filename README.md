@@ -4,31 +4,31 @@ Seniority classification and retrieval pipeline for software engineering job pos
 
 ---
 
-## 1. The Problem (Whiteboard First)
+## Problem
 
-Job titles alone are unreliable seniority filters because employers routinely pair plain titles ("Software Engineer") with high experience floors or graduate-degree gates buried inside the posting body. A production classifier also has to keep its accuracy on postings published months later without carrying gigabytes of PyTorch inside the serving container.
+Job titles alone are unreliable seniority filters because employers routinely pair plain titles ("Software Engineer") with high experience floors or graduate degree gates buried inside the posting body. A production classifier also has to keep its accuracy on postings published months later without carrying gigabytes of PyTorch inside the serving container.
 
 ```mermaid
-flowchart LR
+flowchart TD
     A["Raw Job Postings"] --> B["Duplicate-Grouped\nTemporal Splits\n(286 test / 1,968 future)"]
     B --> C["Baselines & Policy Probe\nTitle Rule, TF-IDF,\nB-Spline Logistic"]
     B --> D["Distilled Encoder\nPyTorch / MLX LoRA ->\nCPU ONNX Bundle"]
-    D --> E["FastAPI + Kubernetes\nZero PyTorch in Image\n~5s Rehearsed Rollback"]
+    D --> E["FastAPI + Kubernetes\nNo PyTorch in Image\n~5s Rehearsed Rollback"]
 ```
 
 ---
 
-## 2. Simplify (Baseline First)
+## Baselines
 
 Before fine-tuning a neural encoder, three simpler baselines establish what each layer buys:
 
-1. **Title rule (`0.865` test / `0.868` temporal F1):** Filters obvious senior titles only, leaving hard full-time rows at base-rate precision (`0.762` / `0.767`).
-2. **TF-IDF logistic regression (`0.891` / `0.888`):** Captures lexical signals quickly on duplicate-grouped splits.
-3. **B-spline policy logistic probe (`0.901` / `0.917`):** Models stated years of experience plus senior, graduate-degree, and new-grad body indicators directly, giving an interpretable monotonic audit alongside the neural encoder.
+1. **Title rule (`0.865` test / `0.868` temporal F1):** Filters obvious senior titles only, leaving hard full time rows at base rate precision (`0.762` / `0.767`).
+2. **TF-IDF logistic regression (`0.891` / `0.888`):** Captures lexical signals quickly on splits grouped by duplicate postings.
+3. **B-spline policy logistic probe (`0.901` / `0.917`):** Models stated years of experience plus senior, graduate degree, and new grad body indicators directly, giving an interpretable monotonic audit alongside the neural encoder.
 
 ---
 
-## 3. Presentable Evidence
+## Results
 
 <p align="center">
   <img src="docs/figures/benchmark-and-monotonicity.svg" alt="Seniority classifier F1 across test and temporal splits alongside B-spline years of experience monotonicity audit" width="820" />
@@ -47,14 +47,14 @@ Measured on hard full-time rows where title rules stay at base-rate precision (2
 
 ---
 
-## 4. Expound & Collaborate (Failure Modes & Where to Zoom In)
+## Failure Modes and Code Map
 
-- **Silent tail mislabels caught by shape:** Aggregate `0.955` F1 hid two mislabeled 11–15 year postings in the sparse upper tail. Plotting the 1,000-draw bootstrap B-spline exposed the `+0.87` monotonicity break immediately ([src/baselines/policy_logistic.py](src/baselines/policy_logistic.py)).
+- **Upper tail mislabels caught by shape:** Aggregate `0.955` F1 hid two mislabeled postings asking for 11 to 15 years of experience in the sparse upper tail. Plotting the bootstrap B-spline across 1,000 draws exposed the `+0.87` monotonicity break immediately ([src/baselines/policy_logistic.py](src/baselines/policy_logistic.py)).
 - **Checkpoint resume loss spike:** MLX Adam saves no optimizer state, so resuming LoRA fine-tuning at batch 1,400 with full learning rate spiked dev loss from `0.0150` to `0.0616` until resume warmup was added ([docs/experiments.md](docs/experiments.md)).
-- **Zoom in together:**
+- **Key files and interactive app:**
   - Interactive benchmark and B-spline slider: [krutledge.com/apps/job-posting-classifier/](https://krutledge.com/apps/job-posting-classifier/)
-  - Duplicate-grouped splits and ONNX export: [src/dataset/export.py](src/dataset/export.py) · [src/encoder/export_onnx.py](src/encoder/export_onnx.py)
-  - FastAPI + Kubernetes manifests: [src/serve/app.py](src/serve/app.py) · [k8s/deployment.yaml](k8s/deployment.yaml)
+  - Grouped splits and ONNX export: [src/dataset/export.py](src/dataset/export.py) · [src/encoder/export_onnx.py](src/encoder/export_onnx.py)
+  - FastAPI and Kubernetes manifests: [src/serve/app.py](src/serve/app.py) · [k8s/deployment.yaml](k8s/deployment.yaml)
 
 ---
 
