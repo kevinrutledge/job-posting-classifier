@@ -30,7 +30,11 @@ Before fine-tuning a neural encoder, three simpler baselines establish what each
 
 ## 3. Presentable Evidence
 
-![Classifier F1 benchmark and B-spline monotonicity audit](docs/figures/benchmark-and-monotonicity.svg)
+<p align="center">
+  <img src="docs/figures/benchmark-and-monotonicity.svg" alt="Seniority classifier F1 across test and temporal splits alongside B-spline years of experience monotonicity audit" width="820" />
+  <br />
+  <em>Fig. 1. Held-out and future temporal F1 across title rules, TF-IDF, B-spline logistic, and fp32 ONNX ModernBERT (left), plus the bootstrap B-spline years curve (1,000 draws) exposing upper-tail teacher mislabels (right).</em>
+</p>
 
 Measured on hard full-time rows where title rules stay at base-rate precision (286 held-out test rows and 1,968 future temporal rows, with full intervals in [docs/experiments.md](docs/experiments.md)):
 
